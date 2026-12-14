@@ -8,7 +8,7 @@ This document describes the binary protocol used for communication between the N
 - **Port:** `4242`
 - **Byte Order:** Little Endian
 - **Current Protocol Version:** `7`
-- **Connection Model:** Single-client: the server accepts one connection at a time; new connections are rejected while the original remains open (a watchdog timer protects against clients that become unresponsive).
+- **Connection Model:** Single-client: the server accepts one connection at a time; new connections are rejected while the original remains open. The server closes a connection that sends nothing for the inactivity timeout (default 15 s, server option `-c`), so clients must send at least a `KEEPALIVE` within that time.
 
 ## Protocol Header
 
@@ -45,6 +45,29 @@ Functional commands (like Power Ramp or Monitoring) may return errors or produce
 - **Active Slots Mask**: A bitmask where bit `N` is 1 if slot `N` is present and should be managed.
 - **Immutable Masks**: An array of bitmasks (one per slot) defining channels that are "immutable" (cannot be changed by standard power and trigger enable/disable commands). This is typically used to protect channels not connected to a module.
 
+Since the configuration is lost whenever the connection closes, a client that reconnects must send `SYS_SET_CONFIG` again before any other command.
+
+## Slots, Channels and Units
+
+- **Slots** are numbered 1-9 and 13-21 (18 CTDB boards). Slot bitmasks use bit `N` for slot `N`.
+- **Channels** are numbered 1-15 within a slot. Channel bitmasks (power, trigger, over/under-current, immutable) use bit `N` for channel `N`; bit 0 is unused.
+- All values are sent as raw hardware codes. The server clips out-of-range values to the maximum rather than returning an error.
+
+| Quantity | Unit per code | Range (codes) | Range (physical) |
+| :--- | :--- | :--- | :--- |
+| Trigger delay | 32.64 ps | 0-151 | 0-4.93 ns |
+| Current and current limits | 0.485 mA | 0-4095 | 0-1986 mA |
+| MCF delay | 20 ns | 0-7 | 0-140 ns |
+| L1 deadtime | 5 ns | 0-255 | 0-1275 ns |
+| MCF threshold | 1 module | 0-511 | |
+| L2CB timestamp | 8 ns (125 MHz clock) | 48-bit | |
+
+## Batch Replies and Failing Boards
+
+The batch replies (`BATCH_MONITOR_ALL`, `FAST_POLL`, `SLOW_POLL` and `L1SCALERS_POLL`) contain one entry per active slot whose readout succeeded, in slot order. A slot whose readout fails (e.g. SPI timeout on a faulty or missing CTDB) is **omitted** from the reply rather than failing the whole batch, so `count` may be less than the number of active slots. Clients should match entries to slots using each entry's `slot` field and treat an absent slot as offline. The server logs when a slot starts failing and when it recovers.
+
+The single-slot requests `CTDB_GET_MONITORING` and `CTDB_GET_CONFIG` return `L2TCP_ERR_HARDWARE_ERROR` if the slot's readout fails.
+
 ## Message Types
 
 | Value | Name | Description | Request Payload | Response Payload |
@@ -57,7 +80,7 @@ Functional commands (like Power Ramp or Monitoring) may return errors or produce
 | `0x04` | `L2TCP_MSG_SYS_SET_ALL_TRIG_EN`| Enable/disable all triggers. | `uint16` (1/0) | `ACK` |
 | `0x05` | `L2TCP_MSG_SYS_SET_ALL_TRIG_DELAY`| Set delay for all channels. | `uint16` | `ACK` |
 | `0x06` | `L2TCP_MSG_KEEPALIVE` | Keepalive message. | None | `ACK` |
-| `0x07` | `L2TCP_MSG_HELLO` | Version negotiation. | `uint16` (version) | `uint16` (version) |
+| `0x07` | `L2TCP_MSG_HELLO` | Protocol version check. | `uint16` (version) | `uint16` (version) |
 | `0x10` | `L2TCP_MSG_L2CB_GET_STATE` | Request L2CB state. | None | `L2CB State` |
 | `0x11` | `L2TCP_MSG_L2CB_SET_MCF_EN` | Set MCF Enable. | `uint16` (1/0) | `ACK` |
 | `0x12` | `L2TCP_MSG_L2CB_SET_GLITCH_EN` | Set Glitch Filter Enable. | `uint16` (1/0) | `ACK` |
@@ -110,7 +133,7 @@ Used for various setters (MCF Enable, Thresholds, etc.).
 ### 4. L2CB State (`L2TCP_MSG_L2CB_GET_STATE` Response)
 | Offset | Field | Type | Description |
 | :--- | :--- | :--- | :--- |
-| 0 | `timestamp` | `uint64` | Server timestamp (latched from 125MHz hardware clock). |
+| 0 | `timestamp` | `uint64` | L2CB timestamp in 8 ns ticks (48-bit, latched from the 125 MHz hardware clock). |
 | 8 | `busy_mask` | `uint32` | Current Busy bitmask for slots 1-21. |
 | 12 | `busy_stuck` | `uint32` | Stuck Busy bitmask for slots 1-21. |
 | 16 | `tib_input_count` | `uint32` | 32-bit TIB camera input counter. |
@@ -125,30 +148,36 @@ Used for various setters (MCF Enable, Thresholds, etc.).
 ### 5. Channel Control (`L2TCP_MSG_CTDB_SET_CH_POWER` / `SET_CH_TRIG`)
 | Offset | Field | Type | Description |
 | :--- | :--- | :--- | :--- |
-| 0 | `slot` | `uint16` | Slot number (1-21). |
-| 2 | `channel` | `uint16` | Channel number (0-14). |
+| 0 | `slot` | `uint16` | Slot number (1-9, 13-21); must be active. |
+| 2 | `channel` | `uint16` | Channel number (1-15). |
 | 4 | `enable` | `uint16` | 1 = Enable, 0 = Disable. |
 
 ### 6. Channel Delay (`L2TCP_MSG_CTDB_SET_CH_DELAY`)
 | Offset | Field | Type | Description |
 | :--- | :--- | :--- | :--- |
-| 0 | `slot` | `uint16` | Slot number (1-21). |
-| 2 | `channel` | `uint16` | Channel number (0-14). |
-| 4 | `delay` | `uint16` | Delay value. |
+| 0 | `slot` | `uint16` | Slot number (1-9, 13-21); must be active. |
+| 2 | `channel` | `uint16` | Channel number (1-15). |
+| 4 | `delay` | `uint16` | Delay code (32.64 ps steps, 0-151). |
 
 ### 7. CTDB Limits (`L2TCP_MSG_CTDB_SET_LIMITS`)
 | Offset | Field | Type | Description |
 | :--- | :--- | :--- | :--- |
-| 0 | `slot` | `uint16` | Slot number (1-21). |
-| 2 | `curr_limit_min` | `uint16` | Minimum current limit. |
-| 4 | `curr_limit_max` | `uint16` | Maximum current limit. |
+| 0 | `slot` | `uint16` | Slot number (1-9, 13-21); must be active. |
+| 2 | `curr_limit_min` | `uint16` | Minimum current limit code (0.485 mA steps, 0-4095). |
+| 4 | `curr_limit_max` | `uint16` | Maximum current limit code (0.485 mA steps, 0-4095). |
+
+### 7a. Slot Control (`L2TCP_MSG_L2CB_SET_BUSY_ENABLE_SLOT`)
+| Offset | Field | Type | Description |
+| :--- | :--- | :--- | :--- |
+| 0 | `slot` | `uint16` | Slot number (1-9, 13-21). |
+| 2 | `enable` | `uint16` | 1 = BUSY enabled, 0 = BUSY disabled. |
 
 ### 8. Monitoring Data (`L2TCP_MSG_CTDB_GET_MONITORING` Response)
 | Offset | Field | Type | Description |
 | :--- | :--- | :--- | :--- |
 | 0 | `slot` | `uint16` | Slot number. |
-| 2 | `ctdb_curr` | `uint16` | Total CTDB board current. |
-| 4 | `ch_curr` | `uint16[15]` | Current for each of the 15 channels. |
+| 2 | `ctdb_curr` | `uint16` | Current drawn by the CTDB board itself (0.485 mA steps). |
+| 4 | `ch_curr` | `uint16[15]` | Current for each of the 15 channels (0.485 mA steps). |
 | 34 | `over_curr_mask` | `uint16` | Bitmask of channels in over-current. |
 | 36 | `under_curr_mask`| `uint16` | Bitmask of channels in under-current. |
 | 38 | `pwr_enabled_mask`| `uint16` | Bitmask of channels with power enabled. |
@@ -160,16 +189,16 @@ Used for various setters (MCF Enable, Thresholds, etc.).
 | :--- | :--- | :--- | :--- |
 | 0 | `slot` | `uint16` | Slot number. |
 | 2 | `fw_rev` | `uint16` | CTDB Firmware revision. |
-| 4 | `curr_limit_min` | `uint16` | Current limit min. |
-| 6 | `curr_limit_max` | `uint16` | Current limit max. |
+| 4 | `curr_limit_min` | `uint16` | Current limit min (0.485 mA steps). |
+| 6 | `curr_limit_max` | `uint16` | Current limit max (0.485 mA steps). |
 | 8 | `trig_enabled_mask`| `uint16` | Bitmask of enabled triggers. |
-| 10 | `trig_delays` | `uint16[15]`| Delay settings for 15 channels. |
+| 10 | `trig_delays` | `uint16[15]`| Delay codes for the 15 channels (32.64 ps steps). |
 
 ### 10. Batch Monitoring (`L2TCP_MSG_BATCH_MONITOR_ALL` Response)
 | Offset | Field | Type | Description |
 | :--- | :--- | :--- | :--- |
-| 0 | `count` | `uint16` | Number of monitoring entries. |
-| 2 | `entries` | `Monitoring[]` | Array of `Monitoring Data` payloads. |
+| 0 | `count` | `uint16` | Number of monitoring entries (see [Batch Replies](#batch-replies-and-failing-boards)). |
+| 2 | `entries` | `Monitoring[]` | Array of `Monitoring Data` payloads (44 bytes each). |
 
 ### 11. Fast Poll (`L2TCP_MSG_FAST_POLL` Response)
 | Offset | Field | Type | Description |
@@ -180,14 +209,14 @@ Used for various setters (MCF Enable, Thresholds, etc.).
 ### 12. Batch Config (`L2TCP_MSG_SLOW_POLL` Response)
 | Offset | Field | Type | Description |
 | :--- | :--- | :--- | :--- |
-| 0 | `count` | `uint16` | Number of config entries. |
-| 2 | `entries` | `Config[]` | Array of `CTDB Config` payloads. |
+| 0 | `count` | `uint16` | Number of config entries (see [Batch Replies](#batch-replies-and-failing-boards)). |
+| 2 | `entries` | `Config[]` | Array of `CTDB Config` payloads (40 bytes each). |
 
 ### 13. L1 Scalers Poll (`L2TCP_MSG_L1SCALERS_POLL` Response)
 | Offset | Field | Type | Description |
 | :--- | :--- | :--- | :--- |
-| 0 | `count` | `uint32` | Number of L1 scaler entries. |
-| 4 | `entries` | `L1 Scalers[]` | Array of `L1 Scalers` payloads, one per active slot returned by the server. |
+| 0 | `count` | `uint32` | Number of L1 scaler entries (see [Batch Replies](#batch-replies-and-failing-boards)). |
+| 4 | `entries` | `L1 Scalers[]` | Array of `L1 Scalers` payloads, one per active slot whose readout succeeded. |
 
 Each `L1 Scalers` entry is 68 bytes:
 
@@ -229,33 +258,33 @@ Each `L1 Scalers` entry is 68 bytes:
 | 3 | `L2TCP_ERR_MALFORMED_PAYLOAD` | Payload does not match command requirements. |
 | 4 | `L2TCP_ERR_INVALID_PARAMETER` | Parameter value out of range (e.g., invalid slot). |
 | 5 | `L2TCP_ERR_HARDWARE_ERROR` | Error communicating with the FPGA/SMC. |
-| 6 | `L2TCP_ERR_NOT_INITIALIZED` | Command sent before `HELLO` negotiation. |
+| 6 | `L2TCP_ERR_NOT_INITIALIZED` | Command sent before a successful `HELLO` version check. |
 | 7 | `L2TCP_ERR_ARTIFACT_INVALID` | Artifact is not verified or is invalid for flashing. |
 
 ---
 
 ## Example Exchange (Hex)
 
-This example shows a client connecting (Version 6), configuring the standard slots (1-9 and 13-21), setting no immutable channels, and starting a power ramp.
+This example shows a client connecting (Version 7), configuring the standard slots (1-9 and 13-21), setting no immutable channels, and starting a power ramp.
 
 ### 1. HELLO Handshake
-**Client -> Server** (Type: 0x07, Seq: 1, Len: 2, Ver: 6)
-`07 00 01 00 02 00 00 00 06 00`
+**Client -> Server** (Type: 0x07, Seq: 1, Len: 2, Ver: 7)
+`07 00 01 00 02 00 00 00 07 00`
 - `07 00`: Type (HELLO)
 - `01 00`: Seq (1)
 - `02 00`: Len (2)
 - `00 00`: Reserved
-- `06 00`: Payload (Version 6)
+- `07 00`: Payload (Version 7)
 
-**Server -> Client** (Type: 0x07, Seq: 1, Len: 2, Ver: 6)
-`07 00 01 00 02 00 00 00 06 00`
+**Server -> Client** (Type: 0x07, Seq: 1, Len: 2, Ver: 7)
+`07 00 01 00 02 00 00 00 07 00`
 
 ### 2. Configure System Slots
 Standard slots are 1-9 (0x000003FE) and 13-21 (0x003FE000). Total mask: `0x003FE3FE`.
 No immutable channels (all 22 masks = 0).
 
 **Client -> Server** (Type: 0x01, Seq: 2, Len: 48, Mask: 0x003FE3FE...)
-`01 00 02 00 30 00 00 00 FE E3 3F 00 00 00 00 00 ... (44 more 0x00 bytes)`
+`01 00 02 00 30 00 00 00 FE E3 3F 00 00 00 ... 00 00` (the mask is followed by 44 bytes of `0x00`)
 - `01 00`: Type (SYS_SET_CONFIG)
 - `02 00`: Seq (2)
 - `30 00`: Len (48 bytes: 4 for mask + 2*22 for array)

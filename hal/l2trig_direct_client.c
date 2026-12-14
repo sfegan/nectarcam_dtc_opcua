@@ -469,12 +469,12 @@ void print_help() {
     printf("  busy_slot <s.> <o/f>: Set busy mask for specific slot\n");
     printf("  busy_stuck            : Get unified 32-bit busy stuck status\n");
     printf("  mcfthr [val]          : Get or set MCF threshold (L1 counts)\n");
-    printf("  mcfdel [val]          : Get or set MCF delay (5ns/step)\n");
+    printf("  mcfdel [val]          : Get or set MCF delay (20ns/step, 0-7, v14+)\n");
     printf("  deadtime [val]        : Get or set L1 deadtime (5ns/step)\n");
     printf("  trigmask <slot> [mask]: Get or set trigger mask (bit 0 masked)\n");
     printf("  trig <slot> <ch> [on/off]: Get or set trigger for channel\n");
     printf("  alltrig [on|off]      : Set all or show matrix of trigger masks\n");
-    printf("  delay <slot> <ch> [v] : Get or set trigger delay (37ps/step)\n");
+    printf("  delay <slot> <ch> [v] : Get or set trigger delay (32.64ps/step, 0-151)\n");
     printf("  alldelay [val]        : Set all or show matrix of trigger delays\n");
     printf("  powermask <slot> [msk]: Get or set power mask (bit 0 masked)\n");
     printf("  power <slot> <ch> [o/f]: Get or set power for channel\n");

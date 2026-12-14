@@ -14,7 +14,7 @@ The L2 Trigger System manages 270 trigger modules across 18 crate slots (15 chan
 1.  **Backend Server (`l2tcp_server`):** A lightweight C-based server running directly on the ARM-based controller board. It manages the low-level SPI hardware interface, implements power ramping, and provides a binary TCP messaging interface for remote control. See [**`PROTOCOL.md`**](PROTOCOL.md) for details on the binary communication protocol.
 2.  **OPC UA Bridge (`l2trig_asyncua_bridge.py`):** A Python-based server that runs on a control PC. It connects to the backend server over TCP and exposes the system state and control methods via the OPC UA protocol.
 3.  **Direct Client (`l2trig_direct_client`):** A native C command-line tool for the ARM board, used for low-level pre-configuration and diagnostics.
-4.  **GUI (`l2tring_gui.py`):** A GUI test application for monitoring and controlling the system via OPC UA.
+4.  **GUI (`l2trig_gui.py`):** A GUI test application for monitoring and controlling the system via OPC UA.
 5.  **TUI (`l2trig_tui.py`):** A terminal-based interactive interface for real-time monitoring and control via OPC UA.
 
 ---
@@ -33,7 +33,7 @@ wget https://github.com/sfegan/nectarcam_dtc_opcua/releases/download/latest/l2tr
 ```
 
 ### 2. Install Python Bridge (Control PC)
-On your control workstation, you can install the required Python dependencies either using standard `pip` or by creating a dedicated Conda environment.
+On your control workstation, you can install the required Python dependencies either using standard `pip` or by creating a dedicated Conda environment. Python 3.11 or later is required (the `asyncua` 2.x OPC UA library depends on it).
 
 #### Option A: Using standard pip
 ```bash
@@ -61,8 +61,8 @@ Transfer the `l2tcp_server` binary to the ARM board (via `scp`) and run it:
 - `-d <ms>` — Power ramp delay in milliseconds between channels (default: 100ms)
 - `-s <device>` — SMC device path (if not using default)
 - `-v` — Verbose logging (repeat for more verbosity)
-- `-c <ms>` — Client inactivity timeout in milliseconds (default: 60000ms)
-- `-r <ms>` — Socket receive timeout in milliseconds (default: 1000ms)
+- `-c <ms>` — Client inactivity timeout in milliseconds (default: 15000ms)
+- `-r <ms>` — Socket receive timeout in milliseconds (default: 10ms)
 
 ### 4. Start the OPC UA Bridge (Control PC)
 ```bash
@@ -74,7 +74,7 @@ The bridge will connect to the ARM board and start an OPC UA server on `opc.tcp:
 
 ### 5. Use the GUI or OPC UA Client if desired
 ```bash
-python3 l2tring_gui.py --server opc.tcp://<CONTROL_PC_IP>:4840/l2trig/
+python3 l2trig_gui.py --server opc.tcp://<CONTROL_PC_IP>:4840/l2trig/
 ```
 
 ---
@@ -132,7 +132,7 @@ l2trig_direct_client << 'EOF'
 allpower off    # Should presumably be the default on DTC start-up
 mcf on          # Enable the muon candidate flag
 mcfthr 20       # Set the muon threshold to 20 modules
-mcfdel 15       # Set the muon delay to 75 ns (15 × 5ns = 75ns)
+mcfdel 4        # Set the muon delay to 80 ns (4 × 20ns = 80ns)
 trig 21 11 off  # Disable trigger on Slot 21 Channel 11
 trig 21 12 off  # Alternatively, disable all five channels with: 
 trig 21 13 off  # trigmask 21 0x07FE
@@ -161,10 +161,10 @@ All monitoring data is accessible under `L2Trigger.Monitoring`:
 **L2CB Controller Status (Scalars):**
 - `CrateFirmwareRevision` (`UInt16`) — Firmware version
 - `CrateUpTime` (`UInt64`) — Time since boot (nanoseconds)
-- `CrateTIBCameraInputCount` (`UInt64`) — 64-bit software-accumulated camera input triggers
-- `CrateTIBEventOutputCount` (`UInt64`) — 64-bit software-accumulated fanned-out triggers
-- `CrateTIBCameraInputRate` (`Double`) — Real-time input rate (Hz)
-- `CrateTIBEventOutputRate` (`Double`) — Real-time output rate (Hz)
+- `CrateTIBCameraInputCount` (`UInt32`) — 32-bit hardware counter of camera input triggers (wraps at 2³²)
+- `CrateTIBEventOutputCount` (`UInt32`) — 32-bit hardware counter of fanned-out triggers (L1A) (wraps at 2³²)
+- `CrateTIBCameraInputRate` (`Double`) — Input rate (Hz), smoothed with a ~2s time constant; counter wrap-around is handled
+- `CrateTIBEventOutputRate` (`Double`) — Output rate (Hz), smoothed with a ~2s time constant; counter wrap-around is handled
 - `CrateNumMutableModules` (`UInt16`) — Total actively controlled modules
 - `CrateNumPoweredModules` (`UInt16`) — Modules currently powered
 - `CrateNumTriggerEnabledModules` (`UInt16`) — Modules with trigger enabled
@@ -175,7 +175,7 @@ All monitoring data is accessible under `L2Trigger.Monitoring`:
 - `CrateMCFEnabled` (`Boolean`) — MCF propagation state
 - `CrateBusyGlitchFilterEnabled` (`Boolean`) — Glitch filter state
 - `CrateTIBTriggerBusyBlockEnabled` (`Boolean`) — TIB blocking state
-- `CrateMCFThreshold` (`UInt16`) — MCF threshold (0-512 channels)
+- `CrateMCFThreshold` (`UInt16`) — MCF threshold (0-511 modules)
 - `CrateMCFDelay` (`Double`) — MCF delay in ns (0-140ns in 20ns steps)
 - `CrateL1Deadtime` (`Double`) — L1 deadtime in ns (0-1275ns in 5ns steps)
 
@@ -192,7 +192,7 @@ All monitoring data is accessible under `L2Trigger.Monitoring`:
 **Per-Module Data (Arrays; one element per configured channel):**
 - `ModulePowerEnabled` (`Boolean[]`) — Power state (1=on/0=off)
 - `ModuleCurrent` (`Double[]`) — Current reading (mA in 0.485mA steps)
-- `ModuleState` (`String[]`) — Detailed state (on/off/error_over_current/error_under_current/error_both/offline)
+- `ModuleState` (`String[]`) — Detailed state (on/off/error_over_current/error_under_current/error_both/offline). `offline` means no data is available for the module's board: either the TCP connection is down, or the board's readout is failing (e.g. SPI timeouts), in which case the backend server omits that board while the rest of the crate continues to be monitored
 - `ModuleTriggerEnabled` (`Boolean[]`) — Trigger state (1=enabled/0=disabled)
 - `ModuleTriggerDelay` (`Double[]`) — Trigger delay in ns (0-4.93ns in 32.64ps steps)
 - `ModuleIsMutable` (`Boolean[]`) — Whether server controls this module
@@ -212,12 +212,12 @@ If only specific slots are enabled (via `--slots`), module numbers are renumbere
 
 ### Control Methods
 
-Methods return a string prefixed with **`OK:`** or **`ERROR:`**. Boards are indexed by slot number (1-9, 13-21); modules are indexed 1-270 (or 1-N if fewer slots are enabled).
+Methods return a string prefixed with **`OK`** or **`ERROR:`**, including when the backend server reports a hardware error or the TCP connection is lost. Slot arguments take the physical slot number (1-9, 13-21); board arguments take the board index (1 to the number of enabled slots, in slot order); modules are indexed 1-270 (or 1-N if fewer slots are enabled). Physical values (delays, currents, deadtime) are rounded to the nearest hardware step and clipped to the valid range; if a value is clipped, a note is appended to the `OK` result.
 
 | Method | Parameters | Description |
 | :--- | :--- | :--- |
 | `EmergencyShutdown` | None | Immediately disable all power |
-| `ResetTIBEventCount` | None | Reset hardware counter and 64-bit software accumulator |
+| `ResetTIBEventCount` | None | Reset both hardware TIB counters (camera input and event output) |
 | `SetAllBusyEnabled` | `enabled: Boolean` | Enable/Disable BUSY for all active slots |
 | `SetBoardBusyEnabled` | `board: Int32, enabled: Boolean` | Enable/Disable BUSY for specific board index |
 | `SetSlotBusyEnabled` | `slot: Int16, enabled: Boolean` | Enable/Disable BUSY for specific slot ID |
@@ -233,8 +233,8 @@ Methods return a string prefixed with **`OK:`** or **`ERROR:`**. Boards are inde
 | `SetModuleTriggerDelay` | `module: Int32, ns: Double` | Set trigger delay for specific module (0-4.93ns in 32.64ps steps) |
 | `SetSlotChannelTriggerDelay` | `slot: Int16, channel: Int16, ns: Double` | Set trigger delay for specific module by slot and channel (0-4.93ns in 32.64ps steps) |
 | `SetMCFEnabled` | `enabled: Boolean` | Enable muon candidate flag propagation to TIB |
-| `SetMCFDelay` | `delay: Double` | Set MCF delay in ns (0-75ns in 5ns steps) |
-| `SetMCFThreshold` | `threshold: Int16` | Set MCF threshold in modules (0-512) |
+| `SetMCFDelay` | `delay: Double` | Set MCF delay in ns (0-140ns in 20ns steps) |
+| `SetMCFThreshold` | `threshold: Int16` | Set MCF threshold in modules (0-511) |
 | `SetBusyGlitchFilterEnabled`| `enabled: Boolean` | Enable/Disable busy glitch filter |
 | `SetTIBTriggerBusyBlockEnabled`| `enabled: Boolean` | Enable/Disable TIB trigger blocking |
 | `SetL1Deadtime` | `deadtime: Double` | Set L1 deadtime in ns (0-1275ns in 5ns steps) |
@@ -251,9 +251,13 @@ The `l2trig_asyncua_bridge.py` supports several advanced options:
 - `--device-timeout`: TCP connection and receive timeout in seconds (default: 5.0)
 - `--poll-interval`: Frequency of fast updates in seconds for currents and errors (default: 1.0)
 - `--poll-ratio`: Ratio of fast to slow polling cycles for firmware and configuration (default: 10, meaning slow poll every 10 fast polls)
-- `--slots`: Comma-separated list of slots to enable (e.g., `--slots 1,2,3,13,14`); if omitted, all valid slots (1-9, 13-21) are enabled
+- `--variable-lifetime`: Time in seconds for which variables keep an "uncertain, last usable value" status after the TCP connection is lost, before becoming "bad, no communication" (default: 10.0)
+- `--slots`: Comma-separated list of slots to enable (e.g., `--slots 1,2,3,13,14`); if omitted, all valid slots (1-9, 13-21) are enabled. The bridge refuses to start if any slot is invalid; duplicates are ignored
 - `--immutable-channels`: Comma-separated list of channels the server should not modify (default: `S21C11,S21C12,S21C13,S21C14,S21C15`). Format: `S<slot>C<channel>` (e.g., `S1C1,S18C15`)
 - `--opcua-endpoint`: OPC UA server endpoint URL (default: `opc.tcp://0.0.0.0:4840/l2trig/`)
+- `--opcua-namespace`: OPC UA namespace URI (default: `http://cta-observatory.org/nectarcam/l2trig/`)
+- `--opcua-root`: Root object path in the OPC UA address space (default: `L2Trigger`); dot-separated components create nested browse levels
+- `--monitoring-path`: Name of the monitoring object under the root (default: `Monitoring`)
 - `--opcua-user`: Username:password for authentication (format: `user:pass`). Optional: if omitted (the default), the server accepts anonymous connections. If given, anonymous connections are refused and only this username and password are accepted. Note that the server does not configure an encrypted security policy, so the password is sent unencrypted; use it only on a trusted network.
 - `--reconnection-backoff-interval`: Maximum delay between reconnection attempts in seconds (default: 30.0)
 - `--log-level`: Logging verbosity (DEBUG, INFO, WARNING, ERROR; default: INFO)
@@ -338,13 +342,13 @@ Five client applications are included in the repository for different use cases.
 - `l2trig_gui.py`: A GUI application for monitoring and controlling the system via OPC UA. It provides real-time status updates and interactive controls for power and trigger settings.
 - `l2trig_tui.py`: A text-based terminal interface (TUI) for monitoring and control via OPC UA. It provides a dense, real-time overview of the system state and is ideal for use over remote terminal connections.
 - `l2trig_test_opcua_cli.py`: An interactive command-line client for testing and debugging the OPC UA interface. It allows users to read monitoring variables and call control methods directly from the terminal, making it useful for quick tests and automation scripts.
-- `l2trig_test_tcp_client.py`: A simple TCP client for testing the backend server's binary protocol. It can be used to send raw commands and receive responses, bypassing the OPC UA layer for low-level diagnostics.
+- `l2trig_test_tcp_cli.py`: A simple TCP client for testing the backend server's binary protocol. It can be used to send raw commands and receive responses, bypassing the OPC UA layer for low-level diagnostics.
 - `l2trig_direct_client`: A command-line tool that runs on the ARM board, allowing direct access to the hardware for pre-configuration and diagnostics. It supports commands for reading firmware versions, configuring power and trigger settings, and more.
 
 ### Active slots vs immutable channels
-The backend server can be configured to manage a subset of the total 18 available slots using the `--slots` option of `l2trig_asyncua_bridge` (see below). Only channels in these active slots will be monitored and controlled by the server. This allows for scenarios where not all slots are populated or where CTDB slots are malfunctioning and should be ignored. In this case the backend server will never attempt communication with inactive slots. Active slots can only be changed by restarting the OPCUA server with a different `--slots` configuration. Thie list of active slots is communicated to the backend server at startup of the OPCUA server - the backend server itself does not need to be restarted when the active slots are changed. The variables `BoardSlotId` and `ModuleSlotId` can be used to map the module indices to their physical slot numbers.
+The backend server can be configured to manage a subset of the total 18 available slots using the `--slots` option of `l2trig_asyncua_bridge` (see [Bridge Configuration](#bridge-configuration)). Only channels in these active slots will be monitored and controlled by the server. This allows for scenarios where not all slots are populated or where CTDB slots are malfunctioning and should be ignored. In this case the backend server will not attempt communication with inactive slots, with two exceptions: `EmergencyShutdown` switches off power in all 18 slots, and starting or stopping the L1 scalers (`SetL1ScalerEnabled`) is a broadcast write received by all boards. Active slots can only be changed by restarting the OPCUA server with a different `--slots` configuration. The list of active slots is communicated to the backend server at startup of the OPCUA server - the backend server itself does not need to be restarted when the active slots are changed. The variables `BoardSlotId` and `ModuleSlotId` can be used to map the module indices to their physical slot numbers.
 
-Immutable channels are a separate concept that applies to individual channels within the active slots. An immutable channel is one that the backend server will never attempt to change the power or trigger state of. This allows users to protect specific channels from being powered on or off by the server, which can be useful for known faulty modules or for safety reasons. By default, channels S21C11-S21C15 are marked as immutable, since they are not connected to FEB modules by default, but this can be customized with the `--immutable-channels` option. The list of immutable channels can be modified on the fly by calling the `SetModuleIsImmutable` or `SetSlotChannelIsImmutable` methods via OPCUA, which can be used to add or remove immutability from specific channels without restarting the server OPCUA or backend server. The OPCUA server maintains the list of immutable channels in memory and communicates it to the backend server, enforcing it when processing power and trigger control requests (and in particular, when processing the `SetAllPowerEnabled` request).
+Immutable channels are a separate concept that applies to individual channels within the active slots. An immutable channel is one whose power or trigger state the backend server will not change, with the exception of `EmergencyShutdown`, which switches off power to every channel, immutable or not. This allows users to protect specific channels from being powered on or off by the server, which can be useful for known faulty modules or for safety reasons. By default, channels S21C11-S21C15 are marked as immutable, since they are not connected to FEB modules by default, but this can be customized with the `--immutable-channels` option. The list of immutable channels can be modified on the fly by calling the `SetModuleIsImmutable` or `SetSlotChannelIsImmutable` methods via OPCUA, which can be used to add or remove immutability from specific channels without restarting the server OPCUA or backend server. The OPCUA server maintains the list of immutable channels in memory and communicates it to the backend server, enforcing it when processing power and trigger control requests (and in particular, when processing the `SetAllPowerEnabled` request).
 
 ### Safe Power Ramping
 The backend server implements a **round-robin sequence** to prevent excessive inrush currents. When `SetAllPowerEnabled(true)` is called:
@@ -352,7 +356,7 @@ The backend server implements a **round-robin sequence** to prevent excessive in
 2.  The first module in each CTDB board is powered up (S1C1, S2C1, S9C1, S13C1... S21C1).
 3.  A configurable delay (default 100ms) is introduced to allow inrush currents to stabilize.
 4.  The sequence moves to the next module attached to each CTDB board (S1C2, ... S21C2) and these two steps repeat until all modules are powered.
-5.  The power state of any immutable channels is never changed by the server.
+5.  The power state of any immutable channels is not changed by the ramp.
 
 ### Recovery from Under/Overcurrent Errors
 If a module is in an under/over current error state, the backend server **automatically clears this error** when the channel is commanded to power on, either using `SetModulePowerEnabled(True)` or during the `SetAllPowerEnabled(True)` ramp sequence. Any such channel is turned off before attempting to power it on again. 
@@ -364,7 +368,7 @@ If a module is consistently tripped due to a hardware fault, the server will log
 ---
 
 ## Cross-compilation of Backend Server Using Supplied Toolchain
-The `toolchain` directory contains a Docker-based cross-compilation environment for building the ARM binaries on Linux. It uses the `arm-none-eabi` toolchain. To build the binaries (as implemented in the GitHub actions workflow included here), run the following command from the repository root:
+The `toolchain` directory contains a prebuilt crosstool-ng GCC cross-compiler (`arm-926ejs-linux-gnueabi`, targeting the ARMv5TE ARM926EJ-S processor on the controller board), packaged as a tarball that runs on x86-64 Linux. To build the binaries (as implemented in the GitHub actions workflow included here), run the following command from the repository root:
 
 ```bash
 tar -xzf toolchain/crosstoll-ng-1.2.00-arm-926ejs-linux-gnueabi.tar.gz -C toolchain
@@ -386,10 +390,3 @@ rm -rf ~/miniconda3/miniconda.sh
 ~/miniconda3/bin/conda init bash
 source ~/.bashrc
 ```
-
----
-
-## Note to self
-
-- Push changes to CTA GitLab: `git push cta_gitlab main`
-- Generate new release on GitHub: `git tag v1.0.6` and `git push origin v1.0.6`

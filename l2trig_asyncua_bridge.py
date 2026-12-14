@@ -146,7 +146,7 @@ class L2TriggerBridgeServer:
     _MONITORING_VARS = [
         ("device_host", "", ua.VariantType.String, "Host or IP of the TCP bridge server"),
         ("device_port", 0, ua.VariantType.UInt16, "Port of the TCP bridge server"),
-        ("device_state", 0, ua.VariantType.Int32, "TCP connection state: 1 if connected, 0 otherwise"),
+        ("device_state", 0, ua.VariantType.Int32, "Device state: 0 if TCP connection down, 1 if connected with no modules powered, 2 if connected with at least one module powered"),
         ("device_connected", False, ua.VariantType.Boolean, "TCP connection state (True if connected)"),
         ("device_connection_uptime", 0.0, ua.VariantType.Double, "Time in milliseconds the TCP connection has been up"),
         ("device_connection_downtime", 0.0, ua.VariantType.Double, "Time in milliseconds the TCP connection has been down"),
@@ -156,7 +156,7 @@ class L2TriggerBridgeServer:
         ("CrateMCFEnabled", False, ua.VariantType.Boolean, "L2CB MCF enabled status"),
         ("CrateBusyGlitchFilterEnabled", False, ua.VariantType.Boolean, "L2CB busy glitch filter enabled"),
         ("CrateTIBTriggerBusyBlockEnabled", False, ua.VariantType.Boolean, "L2CB TIB trigger blocking enabled"),
-        ("CrateMCFThreshold", 0, ua.VariantType.UInt16, "L2CB MCF threshold (0-512)"),
+        ("CrateMCFThreshold", 0, ua.VariantType.UInt16, "L2CB MCF threshold in modules (0-511)"),
         ("CrateMCFDelay", 0.0, ua.VariantType.Double, "L2CB MCF delay in ns"),
         ("CrateL1Deadtime", 0.0, ua.VariantType.Double, "L2CB L1 deadtime in ns"),
         ("CrateTIBCameraInputCount", 0, ua.VariantType.UInt32, "TIB trigger input counter (32-bit hardware)"),

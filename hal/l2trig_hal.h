@@ -87,7 +87,7 @@ static inline void cta_l2cb_delay_cycles(volatile uint32_t cycles)
 #define ADDR_CTA_L2CB_TEST		0x10		// Test Register, 16 bit r/w
 #define ADDR_CTA_L2CB_L1SEL		0x12		// L1 Trigger channel select for masking and up delay adjust
 #define ADDR_CTA_L2CB_L1MSK		0x14		// L1 Trigger mask for channels of selected L2-crate slot
-#define ADDR_CTA_L2CB_L1DEL		0x16		// L1 Trigger Delay in 37 ps steps, 0..5ns range
+#define ADDR_CTA_L2CB_L1DEL		0x16		// L1 Trigger Delay in 32.64 ps steps, codes 0..151 (0..4.93 ns)
 #define ADDR_CTA_L2CB_MUTHR		0x18		// Muon threshold, amount of L1s, causing a Muon-trigger,
 #define ADDR_CTA_L2CB_MUDEL		0x20		// Muon trigger window, in multiples of 20ns (3-bit, v14+)
 #define ADDR_CTA_L2CB_L1DT		0x22		// L1 dead time in multiples of 5ns
