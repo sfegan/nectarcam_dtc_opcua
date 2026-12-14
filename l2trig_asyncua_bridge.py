@@ -11,6 +11,8 @@ Laboratoire Leprince-Ringuet, CNRS/IN2P3, Ecole Polytechnique, Institut Polytech
 import argparse
 import asyncio
 import datetime
+import functools
+import hmac
 import logging
 import signal
 import sys
@@ -23,6 +25,8 @@ from asyncua.server.user_managers import UserManager, User, UserRole
 
 from l2trig_api import (
     L2TriggerSystem,
+    L2TCPServerError,
+    L2TCPVersionMismatchError,
     L2CBStatus,
     CTDBMonitoringData,
     CTDBConfigData,
@@ -83,6 +87,50 @@ def _configure_logging(level: str, log_file: Optional[str]) -> None:
     logging.getLogger("asyncua.server.address_space").addFilter(_SuppressUaStatusCodeTracebacks())
 
 logger = logging.getLogger("cta.l2trigger.bridge")
+
+def _report_errors(func):
+    """Turn exceptions from a method body into the documented "ERROR: ..." result.
+
+    Without this, a server-side error (e.g. a hardware timeout) or a lost TCP
+    connection would surface as an OPC UA Bad status instead of a result string.
+    Apply beneath @uamethod.
+    """
+    @functools.wraps(func)
+    async def wrapper(*args, **kwargs):
+        try:
+            return await func(*args, **kwargs)
+        except L2TCPServerError as e:
+            logger.warning("%s failed: %s", func.__name__, e)
+            return f"ERROR: {e.server_message}"
+        except Exception as e:
+            logger.warning("%s failed: %s", func.__name__, e)
+            return f"ERROR: {e}"
+    return wrapper
+
+# ============================================================================
+# Authentication
+# ============================================================================
+
+class _PasswordUserManager(UserManager):
+    """Accept only sessions whose username/password match a configured user.
+
+    Note: asyncua calls get_user() synchronously (it is not awaited), so this
+    must be a plain method. An async method would return a coroutine object,
+    which is never None, and every login would be accepted.
+    """
+    def __init__(self, users: Dict[str, str]):
+        super().__init__()
+        self._users = dict(users)
+
+    def get_user(self, iserver, username=None, password=None, certificate=None):
+        if username is None or password is None:
+            return None  # anonymous or certificate sessions are not accepted
+        expected = self._users.get(username)
+        if expected is None:
+            return None
+        if not hmac.compare_digest(expected.encode("utf-8"), password.encode("utf-8")):
+            return None
+        return User(role=UserRole.User, name=username)
 
 # ============================================================================
 # OPC UA Server Bridge
@@ -200,8 +248,10 @@ class L2TriggerBridgeServer:
                 self._immutable_masks[slot] = 0
             self._immutable_masks[slot] |= (1 << ch)
 
-        # OPC UA server
-        self.server = Server()
+        # OPC UA server. Authentication is optional: with no users configured the
+        # server accepts anonymous sessions (the NectarCAM default); with users
+        # configured only matching username/password sessions are accepted.
+        self.server = Server(user_manager=_PasswordUserManager(self.opcua_users) if self.opcua_users else None)
         self.namespace_idx = None
         self._vars: Dict[str, Tuple[Any, ua.VariantType]] = {}
         
@@ -275,33 +325,38 @@ class L2TriggerBridgeServer:
             self._reconnect_delay = 1.0
             self._l1scalers_were_active = True  # force scaler poll on first cycle after reconnect
             return True
-        except asyncio.TimeoutError as e:
-            logger.warning(f"TCP connection timeout: {e} (connect: {self.tcp_connect_timeout}s)")
-            self._connected = False
-            self._next_reconnect = now + self._reconnect_delay
-            self._reconnect_delay = min(self._reconnect_delay * 2, self.reconnection_backoff_interval)
-            return False
         except Exception as e:
-            logger.warning(f"Failed to connect to TCP server: {e}")
+            if isinstance(e, L2TCPVersionMismatchError):
+                logger.error(f"Cannot use TCP server: {e}")
+            elif isinstance(e, asyncio.TimeoutError):
+                logger.warning(f"TCP connection timeout: {e} (connect: {self.tcp_connect_timeout}s)")
+            else:
+                logger.warning(f"Failed to connect to TCP server: {e}")
+            # Close any half-established connection (e.g. connected but not
+            # configured), so the next attempt starts again from scratch rather
+            # than finding an open socket and skipping configuration.
+            try:
+                await self.system.disconnect()
+            except Exception:
+                pass
             self._connected = False
             self._next_reconnect = now + self._reconnect_delay
             self._reconnect_delay = min(self._reconnect_delay * 2, self.reconnection_backoff_interval)
             return False
 
     async def init(self):
-        if self.opcua_users:
-            creds = self.opcua_users
-            class _Manager(UserManager):
-                async def get_user(self, iserver, username=None, password=None, certificate=None):
-                    return (User(role=UserRole.User) if creds.get(username) == password else None)
-            self.server.set_user_manager(_Manager())
-
         await self.server.init(shelf_file=None)
         self.server.set_endpoint(self.endpoint)
         self.server.set_server_name("L2 Trigger System OPC UA Bridge")
-        
+
         if self.opcua_users:
-            self.server.set_security_IDs(["Anonymous", "Username"])
+            # Only advertise and accept username/password tokens: anonymous
+            # sessions are rejected before reaching the user manager.
+            self.server.set_identity_tokens([ua.UserNameIdentityToken])
+            logger.info("OPC UA authentication enabled for %d user(s); anonymous access disabled",
+                        len(self.opcua_users))
+        else:
+            logger.info("OPC UA authentication disabled; anonymous access allowed")
 
         self.namespace_idx = await self.server.register_namespace(self.namespace_uri)
 
@@ -420,6 +475,7 @@ class L2TriggerBridgeServer:
             return node
 
         @uamethod
+        @_report_errors
         async def reset_tib_event_count(parent_node):
             """Reset the hardware TIB event counter."""
             logger.info("Resetting TIB event counter")
@@ -433,6 +489,7 @@ class L2TriggerBridgeServer:
         await add_described_method("ResetTIBEventCount", reset_tib_event_count)
 
         @uamethod
+        @_report_errors
         async def set_all_busy_enabled(parent_node, enabled: bool):
             """Enable or disable BUSY contribution for all active slots."""
             logger.info(f"Setting all busy enablement to {enabled}")
@@ -445,6 +502,7 @@ class L2TriggerBridgeServer:
         await add_described_method("SetAllBusyEnabled", set_all_busy_enabled, inputs=[a("enabled", ua.VariantType.Boolean)])
 
         @uamethod
+        @_report_errors
         async def set_board_busy_enabled(parent_node, board: int, enabled: bool):
             """Enable or disable BUSY contribution for a specific board index."""
             if not 1 <= board <= len(self.active_slots): return f"ERROR: Board index {board} out of range"
@@ -458,6 +516,7 @@ class L2TriggerBridgeServer:
                                    inputs=[a("board", ua.VariantType.Int32), a("enabled", ua.VariantType.Boolean)])
 
         @uamethod
+        @_report_errors
         async def set_slot_busy_enabled(parent_node, slot: int, enabled: bool):
             """Enable or disable BUSY contribution for a specific slot ID."""
             if slot not in self.active_slots: return f"ERROR: Slot {slot} not active"
@@ -470,6 +529,7 @@ class L2TriggerBridgeServer:
                                    inputs=[a("slot", ua.VariantType.Int16), a("enabled", ua.VariantType.Boolean)])
 
         @uamethod
+        @_report_errors
         async def emergency_shutdown(parent_node):
             """Immediately disable all power channels."""
             logger.warning("Emergency shutdown called")
@@ -480,6 +540,7 @@ class L2TriggerBridgeServer:
         await add_described_method("EmergencyShutdown", emergency_shutdown)
 
         @uamethod
+        @_report_errors
         async def set_all_power_enabled(parent_node, enabled: bool):
             """Global control to enable or disable power for all modules using a ramp."""
             logger.info(f"Setting all power to {enabled}")
@@ -490,6 +551,7 @@ class L2TriggerBridgeServer:
         await add_described_method("SetAllPowerEnabled", set_all_power_enabled, inputs=[a("enabled", ua.VariantType.Boolean)])
 
         @uamethod
+        @_report_errors
         async def set_module_power(parent_node, module: int, enabled: bool):
             """Enable or disable power for a specific module."""
             try: slot, channel = self._module_to_slot_channel(module)
@@ -504,6 +566,7 @@ class L2TriggerBridgeServer:
                                    inputs=[a("module", ua.VariantType.Int32), a("enabled", ua.VariantType.Boolean)])
 
         @uamethod
+        @_report_errors
         async def set_slot_channel_power(parent_node, slot: int, channel: int, enabled: bool):
             """Enable or disable power for a specific module by slot and channel."""
             if slot not in self.active_slots: return f"ERROR: Slot {slot} not active"
@@ -518,6 +581,7 @@ class L2TriggerBridgeServer:
                                    inputs=[a("slot", ua.VariantType.Int16), a("channel", ua.VariantType.Int16), a("enabled", ua.VariantType.Boolean)])
 
         @uamethod
+        @_report_errors
         async def set_board_current_limits(parent_node, board: int, min_ma: float, max_ma: float):
             """Configure current limits for an entire CTDB board."""
             if not 1 <= board <= len(self.active_slots): return f"ERROR: Board index {board} out of range"
@@ -533,6 +597,7 @@ class L2TriggerBridgeServer:
                                    inputs=[a("board", ua.VariantType.Int32), a("min_ma", ua.VariantType.Double), a("max_ma", ua.VariantType.Double)])
 
         @uamethod
+        @_report_errors
         async def set_slot_current_limits(parent_node, slot: int, min_ma: float, max_ma: float):
             """Configure current limits for an entire CTDB board by slot ID."""
             if slot not in self.active_slots: return f"ERROR: Slot {slot} not active"
@@ -547,6 +612,7 @@ class L2TriggerBridgeServer:
                                    inputs=[a("slot", ua.VariantType.Int16), a("min_ma", ua.VariantType.Double), a("max_ma", ua.VariantType.Double)])
 
         @uamethod
+        @_report_errors
         async def set_module_trigger_enabled(parent_node, module: int, enabled: bool):
             """Enable or disable trigger for a specific module."""
             try: slot, channel = self._module_to_slot_channel(module)
@@ -561,6 +627,7 @@ class L2TriggerBridgeServer:
                                    inputs=[a("module", ua.VariantType.Int32), a("enabled", ua.VariantType.Boolean)])
 
         @uamethod
+        @_report_errors
         async def set_slot_channel_trigger_enabled(parent_node, slot: int, channel: int, enabled: bool):
             """Enable or disable trigger for a specific module by slot and channel."""
             if slot not in self.active_slots: return f"ERROR: Slot {slot} not active"
@@ -575,6 +642,7 @@ class L2TriggerBridgeServer:
                                    inputs=[a("slot", ua.VariantType.Int16), a("channel", ua.VariantType.Int16), a("enabled", ua.VariantType.Boolean)])
 
         @uamethod
+        @_report_errors
         async def set_module_trigger_delay(parent_node, module: int, delay_ns: float):
             """Set trigger delay for a module."""
             try: slot, channel = self._module_to_slot_channel(module)
@@ -590,6 +658,7 @@ class L2TriggerBridgeServer:
                                    inputs=[a("module", ua.VariantType.Int32), a("delay_ns", ua.VariantType.Double)])
 
         @uamethod
+        @_report_errors
         async def set_slot_channel_trigger_delay(parent_node, slot: int, channel: int, delay_ns: float):
             """Set trigger delay for a module by slot and channel."""
             if slot not in self.active_slots: return f"ERROR: Slot {slot} not active"
@@ -605,6 +674,7 @@ class L2TriggerBridgeServer:
                                    inputs=[a("slot", ua.VariantType.Int16), a("channel", ua.VariantType.Int16), a("delay_ns", ua.VariantType.Double)])
 
         @uamethod
+        @_report_errors
         async def set_all_trigger_enabled(parent_node, enabled: bool):
             """Enable or disable triggers for all modules."""
             async with self._lock:
@@ -615,6 +685,7 @@ class L2TriggerBridgeServer:
         await add_described_method("SetAllTriggerEnabled", set_all_trigger_enabled, inputs=[a("enabled", ua.VariantType.Boolean)])
 
         @uamethod
+        @_report_errors
         async def set_all_trigger_delay(parent_node, delay_ns: float):
             """Apply uniform trigger delay to all modules."""
             raw, warn = delay_ns_to_raw(delay_ns)
@@ -626,6 +697,7 @@ class L2TriggerBridgeServer:
         await add_described_method("SetAllTriggerDelay", set_all_trigger_delay, inputs=[a("delay_ns", ua.VariantType.Double)])
 
         @uamethod
+        @_report_errors
         async def set_mcf_enabled(parent_node, enabled: bool):
             async with self._lock: 
                 if not await self._ensure_connected(): return "ERROR: Device not connected"
@@ -634,6 +706,7 @@ class L2TriggerBridgeServer:
         await add_described_method("SetMCFEnabled", set_mcf_enabled, inputs=[a("enabled", ua.VariantType.Boolean)])
 
         @uamethod
+        @_report_errors
         async def set_busy_glitch_filter_enabled(parent_node, enabled: bool):
             async with self._lock: 
                 if not await self._ensure_connected(): return "ERROR: Device not connected"
@@ -642,6 +715,7 @@ class L2TriggerBridgeServer:
         await add_described_method("SetBusyGlitchFilterEnabled", set_busy_glitch_filter_enabled, inputs=[a("enabled", ua.VariantType.Boolean)])
 
         @uamethod
+        @_report_errors
         async def set_tib_trigger_busy_block_enabled(parent_node, enabled: bool):
             async with self._lock: 
                 if not await self._ensure_connected(): return "ERROR: Device not connected"
@@ -650,6 +724,7 @@ class L2TriggerBridgeServer:
         await add_described_method("SetTIBTriggerBusyBlockEnabled", set_tib_trigger_busy_block_enabled, inputs=[a("enabled", ua.VariantType.Boolean)])
 
         @uamethod
+        @_report_errors
         async def set_mcf_delay(parent_node, delay: float):
             raw, warn = mcf_delay_ns_to_raw(delay)
             async with self._lock: 
@@ -659,6 +734,7 @@ class L2TriggerBridgeServer:
         await add_described_method("SetMCFDelay", set_mcf_delay, inputs=[a("delay", ua.VariantType.Double)])
 
         @uamethod
+        @_report_errors
         async def set_mcf_threshold(parent_node, threshold: int):
             raw, warn = _clip(threshold, LIMIT_MCF_THRESH, "threshold", "", 1.0)
             async with self._lock: 
@@ -668,6 +744,7 @@ class L2TriggerBridgeServer:
         await add_described_method("SetMCFThreshold", set_mcf_threshold, inputs=[a("threshold", ua.VariantType.Int16)])
 
         @uamethod
+        @_report_errors
         async def set_l1_deadtime(parent_node, deadtime: float):
             raw, warn = l1_deadtime_ns_to_raw(deadtime)
             async with self._lock: 
@@ -677,6 +754,7 @@ class L2TriggerBridgeServer:
         await add_described_method("SetL1Deadtime", set_l1_deadtime, inputs=[a("deadtime", ua.VariantType.Double)])
 
         @uamethod
+        @_report_errors
         async def set_module_is_immutable(parent_node, module: int, immutable: bool):
             """Set whether a module is immutable (protected from changes)."""
             try: slot, channel = self._module_to_slot_channel(module)
@@ -721,6 +799,7 @@ class L2TriggerBridgeServer:
                                    inputs=[a("module", ua.VariantType.Int32), a("immutable", ua.VariantType.Boolean)])
 
         @uamethod
+        @_report_errors
         async def set_slot_channel_is_immutable(parent_node, slot: int, channel: int, immutable: bool):
             """Set whether a module is immutable (protected from changes) by slot and channel."""
             if slot not in self.active_slots: return f"ERROR: Slot {slot} not active"
@@ -765,6 +844,7 @@ class L2TriggerBridgeServer:
                                    inputs=[a("slot", ua.VariantType.Int16), a("channel", ua.VariantType.Int16), a("immutable", ua.VariantType.Boolean)])
 
         @uamethod
+        @_report_errors
         async def set_l1_scaler_enabled(parent_node, enabled: bool):
             """Enable or disable L1 scalers on all boards."""
             logger.info(f"Setting L1 scaler enabled to {enabled}")
@@ -980,27 +1060,45 @@ class L2TriggerBridgeServer:
 
         try:
             l2cb, mon = await self.system.get_fast_poll()
-            self._connected = True
-            self._last_contact = time.monotonic()
-            self._last_fast_poll_time = now
-            
-            # Check if L1 scalers need to be polled
-            any_l1scaler_active = any(m.l1scaler_active for m in mon.values())
-            l1scaler_polling_enabled = any_l1scaler_active or self._l1scalers_were_active
-            if l1scaler_polling_enabled:
-                l1_scalers = await self.system.get_l1_scalers()
-            else:
-                l1_scalers = {}
-            self._l1scalers_were_active = any_l1scaler_active
-                
-            await self._write_fast_data(l2cb, mon, self._last_fast_poll_time, now)
-            await self._write_l1scaler_data(mon, l1_scalers, self._last_fast_poll_time, l1scaler_polling_enabled)
+        except L2TCPServerError as e:
+            # The server answered, so the connection is fine; keep the last
+            # published values rather than reporting the device as disconnected.
+            # (Failing CTDB slots are omitted by the server, not reported here.)
+            logger.error(f"Fast poll rejected by server: {e}")
+            return
         except Exception as e:
             logger.error(f"Fast poll error: {e}")
-            self._connected = False
-            await self._write_fast_data(L2CBStatus.disconnected(), {}, self._last_fast_poll_time, now)
-            await self._write_l1scaler_data({}, {}, self._last_fast_poll_time, False, force_count_update=True)
-            await self._write_slow_data({}, self._last_slow_poll_time)
+            await self._write_connection_lost(now)
+            return
+
+        self._connected = True
+        self._last_contact = time.monotonic()
+        self._last_fast_poll_time = now
+
+        # Check if L1 scalers need to be polled
+        any_l1scaler_active = any(m.l1scaler_active for m in mon.values())
+        l1scaler_polling_enabled = any_l1scaler_active or self._l1scalers_were_active
+        l1_scalers = {}
+        if l1scaler_polling_enabled:
+            try:
+                l1_scalers = await self.system.get_l1_scalers()
+            except L2TCPServerError as e:
+                logger.error(f"L1 scaler poll rejected by server: {e}")
+            except Exception as e:
+                logger.error(f"L1 scaler poll error: {e}")
+                await self._write_connection_lost(now)
+                return
+        self._l1scalers_were_active = any_l1scaler_active
+
+        await self._write_fast_data(l2cb, mon, self._last_fast_poll_time, now)
+        await self._write_l1scaler_data(mon, l1_scalers, self._last_fast_poll_time, l1scaler_polling_enabled)
+
+    async def _write_connection_lost(self, now: datetime.datetime):
+        """Mark the device disconnected and publish the disconnected state."""
+        self._connected = False
+        await self._write_fast_data(L2CBStatus.disconnected(), {}, self._last_fast_poll_time, now)
+        await self._write_l1scaler_data({}, {}, self._last_fast_poll_time, False, force_count_update=True)
+        await self._write_slow_data({}, self._last_slow_poll_time)
 
     async def _do_poll_slow(self, now: datetime.datetime):
         """Perform slow polling of configurations and update variables"""
@@ -1012,6 +1110,9 @@ class L2TriggerBridgeServer:
             configs = await self.system.get_slow_poll()
             self._last_slow_poll_time = now
             await self._write_slow_data(configs, self._last_slow_poll_time)
+        except L2TCPServerError as e:
+            # Connection is fine; keep the last published configuration
+            logger.error(f"Slow poll rejected by server: {e}")
         except Exception as e:
             logger.error(f"Slow poll error: {e}")
             await self._write_slow_data({}, self._last_slow_poll_time)
@@ -1118,7 +1219,8 @@ def main():
     p.add_argument("--monitoring-path", default="Monitoring",
                    help="Name of the monitoring object under the root")
     p.add_argument("--opcua-user", default=None, metavar="USER:PASS",
-                   help="OPC UA username:password (disables anonymous access)")
+                   help="OPC UA username:password; if given, anonymous access is refused and only "
+                        "this user is accepted (default: no authentication, anonymous access allowed)")
     p.add_argument("--poll-interval", type=float, default=1.0, help="Polling interval in seconds")
     p.add_argument("--poll-ratio", type=int, default=10, help="Ratio of fast to slow polling cycles")
     p.add_argument("--reconnection-backoff-interval", type=float, default=30.0, help="Maximum delay between reconnection attempts (seconds)")

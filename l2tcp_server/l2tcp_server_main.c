@@ -437,6 +437,79 @@ static void fill_l2cb_state(l2tcp_payload_l2cb_state_t *p) {
     p->reserved = 0;
 }
 
+/* --- Per-slot readout helpers --- */
+
+/*
+ * Batch replies (BATCH_MONITOR_ALL, FAST_POLL, SLOW_POLL, L1SCALERS_POLL) omit
+ * any slot whose readout fails, rather than failing the whole batch, so that one
+ * faulty CTDB does not blind monitoring of the rest of the crate. The client sees
+ * the slot as absent (offline). These masks track which slots are currently
+ * failing so that failures and recoveries are logged once, not on every poll.
+ */
+static uint32_t g_failed_slots_monitor = 0;
+static uint32_t g_failed_slots_config = 0;
+static uint32_t g_failed_slots_l1scalers = 0;
+
+static void note_slot_status(uint32_t *failed_mask, int slot, int err, const char *what) {
+    uint32_t bit = 1U << slot;
+    if (err != CTA_L2CB_NO_ERROR) {
+        if (!(*failed_mask & bit)) {
+            printf("S%d %s readout failed (%s), omitting slot from batch replies until it recovers\n",
+                   slot, what, cta_l2cb_getErrorString(err));
+            *failed_mask |= bit;
+        }
+    } else if (*failed_mask & bit) {
+        printf("S%d %s readout recovered\n", slot, what);
+        *failed_mask &= ~bit;
+    }
+}
+
+/* Read monitoring data for one slot. Returns the last HAL error, if any. */
+static int read_slot_monitoring(uint16_t s, l2tcp_payload_monitoring_t *resp) {
+    int err, last_err = CTA_L2CB_NO_ERROR;
+    memset(resp, 0, sizeof(*resp));
+    resp->slot = s;
+    if ((err = cta_ctdb_getPowerCurrent(s, 0, &resp->ctdb_curr)) != CTA_L2CB_NO_ERROR) last_err = err;
+    for (int i = 0; i < 15; i++) {
+        if ((err = cta_ctdb_getPowerCurrent(s, (uint16_t)(i + 1), &resp->ch_curr[i])) != CTA_L2CB_NO_ERROR) last_err = err;
+    }
+    if ((err = cta_ctdb_getOverCurrentErrors(s, &resp->over_curr_mask)) != CTA_L2CB_NO_ERROR) last_err = err;
+    if ((err = cta_ctdb_getUnderCurrentErrors(s, &resp->under_curr_mask)) != CTA_L2CB_NO_ERROR) last_err = err;
+    if ((err = cta_ctdb_getPowerEnabled(s, &resp->pwr_enabled_mask)) != CTA_L2CB_NO_ERROR) last_err = err;
+    if ((err = cta_ctdb_getSlaveRegister(s, ADDR_CTA_CTDB_CTRL, &resp->ctrl)) != CTA_L2CB_NO_ERROR) last_err = err;
+    if ((err = cta_ctdb_getSlaveRegister(s, ADDR_CTA_CTDB_STAT, &resp->stat)) != CTA_L2CB_NO_ERROR) last_err = err;
+    return last_err;
+}
+
+/* Read configuration data for one slot. Returns the last HAL error, if any. */
+static int read_slot_config(uint16_t s, l2tcp_payload_config_t *resp) {
+    int err, last_err = CTA_L2CB_NO_ERROR;
+    memset(resp, 0, sizeof(*resp));
+    resp->slot = s;
+    if ((err = cta_ctdb_getFirmwareRevision(s, &resp->fw_rev)) != CTA_L2CB_NO_ERROR) last_err = err;
+    if ((err = cta_ctdb_getPowerCurrentMin(s, &resp->curr_limit_min)) != CTA_L2CB_NO_ERROR) last_err = err;
+    if ((err = cta_ctdb_getPowerCurrentMax(s, &resp->curr_limit_max)) != CTA_L2CB_NO_ERROR) last_err = err;
+    resp->trig_enabled_mask = cta_l2cb_getL1TriggerEnabled(s);
+    for (int i = 0; i < 15; i++) {
+        uint16_t delay_val = 0;
+        if ((err = cta_l2cb_getL1TriggerDelay_err(s, (uint16_t)(i + 1), &delay_val)) != CTA_L2CB_NO_ERROR) last_err = err;
+        resp->trig_delays[i] = delay_val;
+    }
+    return last_err;
+}
+
+/* Read L1A and L1 scaler counters for one slot. Returns the last HAL error, if any. */
+static int read_slot_l1scalers(uint16_t s, l2tcp_payload_l1scalers_t *resp) {
+    int err, last_err = CTA_L2CB_NO_ERROR;
+    memset(resp, 0, sizeof(*resp));
+    resp->slot = (uint32_t)s;
+    if ((err = cta_ctdb_readL1Counter(s, 0, &resp->l1a_slot_count)) != CTA_L2CB_NO_ERROR) last_err = err;
+    for (int i = 0; i < 15; i++) {
+        if ((err = cta_ctdb_readL1Counter(s, (uint16_t)(i + 1), &resp->l1_channel_count[i])) != CTA_L2CB_NO_ERROR) last_err = err;
+    }
+    return last_err;
+}
+
 static void handle_request() {
     l2tcp_header_t hdr;
     struct timespec trecv0, trecv1, tproc;
@@ -868,19 +941,9 @@ static void handle_request() {
                 resp.hdr.len = sizeof(l2tcp_payload_monitoring_t);
                 resp.hdr.reserved = 0;
 
-                resp.payload.slot = slot;
-                int err = CTA_L2CB_NO_ERROR;
-                int last_err = CTA_L2CB_NO_ERROR;
-                
-                if ((err = cta_ctdb_getPowerCurrent(slot, 0, &resp.payload.ctdb_curr)) != CTA_L2CB_NO_ERROR) last_err = err;
-                for (int i = 0; i < 15; i++) {
-                    if ((err = cta_ctdb_getPowerCurrent(slot, (uint16_t)(i + 1), &resp.payload.ch_curr[i])) != CTA_L2CB_NO_ERROR) last_err = err;
-                }
-                if ((err = cta_ctdb_getOverCurrentErrors(slot, &resp.payload.over_curr_mask)) != CTA_L2CB_NO_ERROR) last_err = err;
-                if ((err = cta_ctdb_getUnderCurrentErrors(slot, &resp.payload.under_curr_mask)) != CTA_L2CB_NO_ERROR) last_err = err;
-                if ((err = cta_ctdb_getPowerEnabled(slot, &resp.payload.pwr_enabled_mask)) != CTA_L2CB_NO_ERROR) last_err = err;
-                if ((err = cta_ctdb_getSlaveRegister(slot, ADDR_CTA_CTDB_CTRL, &resp.payload.ctrl)) != CTA_L2CB_NO_ERROR) last_err = err;
-                if ((err = cta_ctdb_getSlaveRegister(slot, ADDR_CTA_CTDB_STAT, &resp.payload.stat)) != CTA_L2CB_NO_ERROR) last_err = err;
+                l2tcp_payload_monitoring_t payload;
+                int last_err = read_slot_monitoring(slot, &payload);
+                resp.payload = payload;
 
                 if (last_err != CTA_L2CB_NO_ERROR) {
                     send_error(hdr.seq, L2TCP_ERR_HARDWARE_ERROR, cta_l2cb_getErrorString(last_err));
@@ -895,69 +958,49 @@ static void handle_request() {
             struct timespec t0, t1, t2;
             if (g_server.verbose > 2) get_now(&t0);
 
-            int count = 0;
-            for (int s = L2TCP_MIN_SLOT; s <= L2TCP_MAX_SLOT; s++) {
-                if (is_slot_active(s)) count++;
-            }
-            
             /* Use static buffer to avoid large stack allocation on embedded systems */
             static l2tcp_msg_batch_monitor_full_t msg;
             memset(&msg, 0, sizeof(msg));
-            msg.payload.count = (uint16_t)count;
-            
-            int idx = 0;
-            int last_err = CTA_L2CB_NO_ERROR;
-            for (int s = L2TCP_MIN_SLOT; s <= L2TCP_MAX_SLOT && idx < count; s++) {
+
+            /* Slots whose readout fails are omitted (see note_slot_status) */
+            int count = 0;
+            for (int s = L2TCP_MIN_SLOT; s <= L2TCP_MAX_SLOT; s++) {
                 if (!is_slot_active(s)) continue;
-                
+
                 struct timespec ts0;
                 if (g_server.verbose > 2) get_now(&ts0);
 
-                l2tcp_payload_monitoring_t *resp = &msg.payload.entries[idx];
-                resp->slot = (uint16_t)s;
-                int err;
-                if ((err = cta_ctdb_getPowerCurrent((uint16_t)s, 0, &resp->ctdb_curr)) != CTA_L2CB_NO_ERROR) last_err = err;
-                for (int i = 0; i < 15; i++) {
-                    if ((err = cta_ctdb_getPowerCurrent((uint16_t)s, (uint16_t)(i + 1), &resp->ch_curr[i])) != CTA_L2CB_NO_ERROR) last_err = err;
-                }
-                if ((err = cta_ctdb_getOverCurrentErrors((uint16_t)s, &resp->over_curr_mask)) != CTA_L2CB_NO_ERROR) last_err = err;
-                if ((err = cta_ctdb_getUnderCurrentErrors((uint16_t)s, &resp->under_curr_mask)) != CTA_L2CB_NO_ERROR) last_err = err;
-                if ((err = cta_ctdb_getPowerEnabled((uint16_t)s, &resp->pwr_enabled_mask)) != CTA_L2CB_NO_ERROR) last_err = err;
-                if ((err = cta_ctdb_getSlaveRegister((uint16_t)s, ADDR_CTA_CTDB_CTRL, &resp->ctrl)) != CTA_L2CB_NO_ERROR) last_err = err;
-                if ((err = cta_ctdb_getSlaveRegister((uint16_t)s, ADDR_CTA_CTDB_STAT, &resp->stat)) != CTA_L2CB_NO_ERROR) last_err = err;
-                
+                int err = read_slot_monitoring((uint16_t)s, &msg.payload.entries[count]);
+                note_slot_status(&g_failed_slots_monitor, s, err, "monitoring");
+                if (err == CTA_L2CB_NO_ERROR) count++;
+
                 if (g_server.verbose > 2) {
                     struct timespec ts1;
                     get_now(&ts1);
                     printf("    [DEBUG] S%02d: %.2fms\n", s, TIMESPEC_DIFF_MS(ts0, ts1));
                 }
-
-                idx++;
             }
+            msg.payload.count = (uint16_t)count;
+
+            if (g_server.verbose > 2) get_now(&t1);
+
+            /* Calculate actual payload size: count (u16) + populated entries */
+            uint16_t payload_size = (uint16_t)(sizeof(uint16_t) + count * sizeof(l2tcp_payload_monitoring_t));
             
-            if (last_err != CTA_L2CB_NO_ERROR) {
-                send_error(hdr.seq, L2TCP_ERR_HARDWARE_ERROR, cta_l2cb_getErrorString(last_err));
-            } else {
-                if (g_server.verbose > 2) get_now(&t1);
+            msg.hdr.type = L2TCP_MSG_BATCH_MONITOR_ALL;
+            msg.hdr.seq = hdr.seq;
+            msg.hdr.len = payload_size;
+            msg.hdr.reserved = 0;
 
-                /* Calculate actual payload size: count (u16) + populated entries */
-                uint16_t payload_size = (uint16_t)(sizeof(uint16_t) + count * sizeof(l2tcp_payload_monitoring_t));
-                
-                msg.hdr.type = L2TCP_MSG_BATCH_MONITOR_ALL;
-                msg.hdr.seq = hdr.seq;
-                msg.hdr.len = payload_size;
-                msg.hdr.reserved = 0;
+            if (g_server.verbose > 1) printf("  -> BATCH MONITOR (%d slots, %u bytes)\n", count, payload_size);
 
-                if (g_server.verbose > 1) printf("  -> BATCH MONITOR (%d slots, %u bytes)\n", count, payload_size);
+            /* Send header + complete batch payload atomically */
+            send_all(g_server.client_fd, &msg, sizeof(l2tcp_header_t) + payload_size);
 
-                /* Send header + complete batch payload atomically */
-                send_all(g_server.client_fd, &msg, sizeof(l2tcp_header_t) + payload_size);
-
-                if (g_server.verbose > 2) {
-                    get_now(&t2);
-                    printf("  [DEBUG] BATCH_MONITOR_ALL: collect=%.2fms, send=%.2fms, total=%.2fms\n",
-                           TIMESPEC_DIFF_MS(t0, t1), TIMESPEC_DIFF_MS(t1, t2), TIMESPEC_DIFF_MS(t0, t2));
-                }
+            if (g_server.verbose > 2) {
+                get_now(&t2);
+                printf("  [DEBUG] BATCH_MONITOR_ALL: collect=%.2fms, send=%.2fms, total=%.2fms\n",
+                       TIMESPEC_DIFF_MS(t0, t1), TIMESPEC_DIFF_MS(t1, t2), TIMESPEC_DIFF_MS(t0, t2));
             }
             break;
         }
@@ -971,53 +1014,34 @@ static void handle_request() {
             /* Part 1: L2CB State */
             fill_l2cb_state(&msg.payload.l2cb);
 
-            /* Part 2: Batch Monitoring */
+            /* Part 2: Batch Monitoring (slots whose readout fails are omitted) */
             int count = 0;
             for (int s = L2TCP_MIN_SLOT; s <= L2TCP_MAX_SLOT; s++) {
-                if (is_slot_active(s)) count++;
+                if (!is_slot_active(s)) continue;
+                int err = read_slot_monitoring((uint16_t)s, &msg.payload.monitor.entries[count]);
+                note_slot_status(&g_failed_slots_monitor, s, err, "monitoring");
+                if (err == CTA_L2CB_NO_ERROR) count++;
             }
             msg.payload.monitor.count = (uint16_t)count;
-            int idx = 0;
-            int last_err = CTA_L2CB_NO_ERROR;
-            for (int s = L2TCP_MIN_SLOT; s <= L2TCP_MAX_SLOT && idx < count; s++) {
-                if (!is_slot_active(s)) continue;
-                l2tcp_payload_monitoring_t *resp = &msg.payload.monitor.entries[idx];
-                resp->slot = (uint16_t)s;
-                int err;
-                if ((err = cta_ctdb_getPowerCurrent((uint16_t)s, 0, &resp->ctdb_curr)) != CTA_L2CB_NO_ERROR) last_err = err;
-                for (int i = 0; i < 15; i++) {
-                    if ((err = cta_ctdb_getPowerCurrent((uint16_t)s, (uint16_t)(i + 1), &resp->ch_curr[i])) != CTA_L2CB_NO_ERROR) last_err = err;
-                }
-                if ((err = cta_ctdb_getOverCurrentErrors((uint16_t)s, &resp->over_curr_mask)) != CTA_L2CB_NO_ERROR) last_err = err;
-                if ((err = cta_ctdb_getUnderCurrentErrors((uint16_t)s, &resp->under_curr_mask)) != CTA_L2CB_NO_ERROR) last_err = err;
-                if ((err = cta_ctdb_getPowerEnabled((uint16_t)s, &resp->pwr_enabled_mask)) != CTA_L2CB_NO_ERROR) last_err = err;
-                if ((err = cta_ctdb_getSlaveRegister((uint16_t)s, ADDR_CTA_CTDB_CTRL, &resp->ctrl)) != CTA_L2CB_NO_ERROR) last_err = err;
-                if ((err = cta_ctdb_getSlaveRegister((uint16_t)s, ADDR_CTA_CTDB_STAT, &resp->stat)) != CTA_L2CB_NO_ERROR) last_err = err;
-                idx++;
-            }
 
-            if (last_err != CTA_L2CB_NO_ERROR) {
-                send_error(hdr.seq, L2TCP_ERR_HARDWARE_ERROR, cta_l2cb_getErrorString(last_err));
-            } else {
-                if (g_server.verbose > 2) get_now(&t1);
+            if (g_server.verbose > 2) get_now(&t1);
 
-                uint16_t monitor_payload_size = (uint16_t)(sizeof(uint16_t) + count * sizeof(l2tcp_payload_monitoring_t));
-                uint16_t total_payload_size = (uint16_t)(sizeof(l2tcp_payload_l2cb_state_t) + monitor_payload_size);
+            uint16_t monitor_payload_size = (uint16_t)(sizeof(uint16_t) + count * sizeof(l2tcp_payload_monitoring_t));
+            uint16_t total_payload_size = (uint16_t)(sizeof(l2tcp_payload_l2cb_state_t) + monitor_payload_size);
 
-                msg.hdr.type = L2TCP_MSG_FAST_POLL;
-                msg.hdr.seq = hdr.seq;
-                msg.hdr.len = total_payload_size;
-                msg.hdr.reserved = 0;
+            msg.hdr.type = L2TCP_MSG_FAST_POLL;
+            msg.hdr.seq = hdr.seq;
+            msg.hdr.len = total_payload_size;
+            msg.hdr.reserved = 0;
 
-                if (g_server.verbose > 1) printf("  -> FAST POLL (%d slots, %u bytes)\n", count, total_payload_size);
+            if (g_server.verbose > 1) printf("  -> FAST POLL (%d slots, %u bytes)\n", count, total_payload_size);
 
-                send_all(g_server.client_fd, &msg, sizeof(l2tcp_header_t) + total_payload_size);
+            send_all(g_server.client_fd, &msg, sizeof(l2tcp_header_t) + total_payload_size);
 
-                if (g_server.verbose > 2) {
-                    get_now(&t2);
-                    printf("  [DEBUG] FAST_POLL: collect=%.2fms, send=%.2fms, total=%.2fms\n",
-                           TIMESPEC_DIFF_MS(t0, t1), TIMESPEC_DIFF_MS(t1, t2), TIMESPEC_DIFF_MS(t0, t2));
-                }
+            if (g_server.verbose > 2) {
+                get_now(&t2);
+                printf("  [DEBUG] FAST_POLL: collect=%.2fms, send=%.2fms, total=%.2fms\n",
+                       TIMESPEC_DIFF_MS(t0, t1), TIMESPEC_DIFF_MS(t1, t2), TIMESPEC_DIFF_MS(t0, t2));
             }
             break;
         }
@@ -1025,55 +1049,36 @@ static void handle_request() {
             struct timespec t0, t1, t2;
             if (g_server.verbose > 2) get_now(&t0);
 
-            int count = 0;
-            for (int s = L2TCP_MIN_SLOT; s <= L2TCP_MAX_SLOT; s++) {
-                if (is_slot_active(s)) count++;
-            }
-
             static l2tcp_msg_batch_config_full_t msg;
             memset(&msg, 0, sizeof(msg));
+
+            /* Slots whose readout fails are omitted (see note_slot_status) */
+            int count = 0;
+            for (int s = L2TCP_MIN_SLOT; s <= L2TCP_MAX_SLOT; s++) {
+                if (!is_slot_active(s)) continue;
+                int err = read_slot_config((uint16_t)s, &msg.payload.entries[count]);
+                note_slot_status(&g_failed_slots_config, s, err, "config");
+                if (err == CTA_L2CB_NO_ERROR) count++;
+            }
             msg.payload.count = (uint16_t)count;
 
-            int idx = 0;
-            int last_err = CTA_L2CB_NO_ERROR;
-            for (int s = L2TCP_MIN_SLOT; s <= L2TCP_MAX_SLOT && idx < count; s++) {
-                if (!is_slot_active(s)) continue;
-                l2tcp_payload_config_t *resp = &msg.payload.entries[idx];
-                resp->slot = (uint16_t)s;
-                int err;
-                if ((err = cta_ctdb_getFirmwareRevision((uint16_t)s, &resp->fw_rev)) != CTA_L2CB_NO_ERROR) last_err = err;
-                if ((err = cta_ctdb_getPowerCurrentMin((uint16_t)s, &resp->curr_limit_min)) != CTA_L2CB_NO_ERROR) last_err = err;
-                if ((err = cta_ctdb_getPowerCurrentMax((uint16_t)s, &resp->curr_limit_max)) != CTA_L2CB_NO_ERROR) last_err = err;
-                resp->trig_enabled_mask = cta_l2cb_getL1TriggerEnabled((uint16_t)s);
-                for (int i = 0; i < 15; i++) {
-                    uint16_t delay_val = 0;
-                    if ((err = cta_l2cb_getL1TriggerDelay_err((uint16_t)s, (uint16_t)(i + 1), &delay_val)) != CTA_L2CB_NO_ERROR) last_err = err;
-                    resp->trig_delays[i] = delay_val;
-                }
-                idx++;
-            }
+            if (g_server.verbose > 2) get_now(&t1);
 
-            if (last_err != CTA_L2CB_NO_ERROR) {
-                send_error(hdr.seq, L2TCP_ERR_HARDWARE_ERROR, cta_l2cb_getErrorString(last_err));
-            } else {
-                if (g_server.verbose > 2) get_now(&t1);
+            uint16_t payload_size = (uint16_t)(sizeof(uint16_t) + count * sizeof(l2tcp_payload_config_t));
 
-                uint16_t payload_size = (uint16_t)(sizeof(uint16_t) + count * sizeof(l2tcp_payload_config_t));
+            msg.hdr.type = L2TCP_MSG_SLOW_POLL;
+            msg.hdr.seq = hdr.seq;
+            msg.hdr.len = payload_size;
+            msg.hdr.reserved = 0;
 
-                msg.hdr.type = L2TCP_MSG_SLOW_POLL;
-                msg.hdr.seq = hdr.seq;
-                msg.hdr.len = payload_size;
-                msg.hdr.reserved = 0;
+            if (g_server.verbose > 1) printf("  -> SLOW POLL (%d slots, %u bytes)\n", count, payload_size);
 
-                if (g_server.verbose > 1) printf("  -> SLOW POLL (%d slots, %u bytes)\n", count, payload_size);
+            send_all(g_server.client_fd, &msg, sizeof(l2tcp_header_t) + payload_size);
 
-                send_all(g_server.client_fd, &msg, sizeof(l2tcp_header_t) + payload_size);
-
-                if (g_server.verbose > 2) {
-                    get_now(&t2);
-                    printf("  [DEBUG] SLOW_POLL: collect=%.2fms, send=%.2fms, total=%.2fms\n",
-                           TIMESPEC_DIFF_MS(t0, t1), TIMESPEC_DIFF_MS(t1, t2), TIMESPEC_DIFF_MS(t0, t2));
-                }
+            if (g_server.verbose > 2) {
+                get_now(&t2);
+                printf("  [DEBUG] SLOW_POLL: collect=%.2fms, send=%.2fms, total=%.2fms\n",
+                       TIMESPEC_DIFF_MS(t0, t1), TIMESPEC_DIFF_MS(t1, t2), TIMESPEC_DIFF_MS(t0, t2));
             }
             break;
         }
@@ -1089,19 +1094,9 @@ static void handle_request() {
                 resp.hdr.len = sizeof(l2tcp_payload_config_t);
                 resp.hdr.reserved = 0;
 
-                resp.payload.slot = slot;
-                int err = CTA_L2CB_NO_ERROR;
-                int last_err = CTA_L2CB_NO_ERROR;
-
-                if ((err = cta_ctdb_getFirmwareRevision(slot, &resp.payload.fw_rev)) != CTA_L2CB_NO_ERROR) last_err = err;
-                if ((err = cta_ctdb_getPowerCurrentMin(slot, &resp.payload.curr_limit_min)) != CTA_L2CB_NO_ERROR) last_err = err;
-                if ((err = cta_ctdb_getPowerCurrentMax(slot, &resp.payload.curr_limit_max)) != CTA_L2CB_NO_ERROR) last_err = err;
-                resp.payload.trig_enabled_mask = cta_l2cb_getL1TriggerEnabled(slot);
-                for (int i = 0; i < 15; i++) {
-                    uint16_t delay_val = 0;
-                    if ((err = cta_l2cb_getL1TriggerDelay_err(slot, (uint16_t)(i + 1), &delay_val)) != CTA_L2CB_NO_ERROR) last_err = err;
-                    resp.payload.trig_delays[i] = delay_val;
-                }
+                l2tcp_payload_config_t payload;
+                int last_err = read_slot_config(slot, &payload);
+                resp.payload = payload;
 
                 if (last_err != CTA_L2CB_NO_ERROR) {
                     send_error(hdr.seq, L2TCP_ERR_HARDWARE_ERROR, cta_l2cb_getErrorString(last_err));
@@ -1119,47 +1114,33 @@ static void handle_request() {
             static l2tcp_msg_l1scalers_poll_t msg;
             memset(&msg, 0, sizeof(msg));
 
+            /* Slots whose readout fails are omitted (see note_slot_status) */
             int count = 0;
             for (int s = L2TCP_MIN_SLOT; s <= L2TCP_MAX_SLOT; s++) {
-                if (is_slot_active(s)) count++;
+                if (!is_slot_active(s)) continue;
+                int err = read_slot_l1scalers((uint16_t)s, &msg.payload.entries[count]);
+                note_slot_status(&g_failed_slots_l1scalers, s, err, "L1 scaler");
+                if (err == CTA_L2CB_NO_ERROR) count++;
             }
             msg.payload.count = (uint32_t)count;
 
-            int idx = 0;
-            int last_err = CTA_L2CB_NO_ERROR;
-            for (int s = L2TCP_MIN_SLOT; s <= L2TCP_MAX_SLOT && idx < count; s++) {
-                if (!is_slot_active(s)) continue;
-                l2tcp_payload_l1scalers_t *resp = &msg.payload.entries[idx];
-                resp->slot = (uint32_t)s;
-                int err;
-                if ((err = cta_ctdb_readL1Counter((uint16_t)s, (uint16_t)0, &resp->l1a_slot_count)) != CTA_L2CB_NO_ERROR) last_err = err;
-                for (int i = 0; i < 15; i++) {
-                    if ((err = cta_ctdb_readL1Counter((uint16_t)s, (uint16_t)(i + 1), &resp->l1_channel_count[i])) != CTA_L2CB_NO_ERROR) last_err = err;
-                }
-                idx++;
-            }
+            if (g_server.verbose > 2) get_now(&t1);
 
-            if (last_err != CTA_L2CB_NO_ERROR) {
-                send_error(hdr.seq, L2TCP_ERR_HARDWARE_ERROR, cta_l2cb_getErrorString(last_err));
-            } else {
-                if (g_server.verbose > 2) get_now(&t1);
+            uint16_t payload_size = (uint16_t)(sizeof(uint32_t) + count * sizeof(l2tcp_payload_l1scalers_t));
 
-                uint16_t payload_size = (uint16_t)(sizeof(uint32_t) + count * sizeof(l2tcp_payload_l1scalers_t));
+            msg.hdr.type = L2TCP_MSG_L1SCALERS_POLL;
+            msg.hdr.seq = hdr.seq;
+            msg.hdr.len = payload_size;
+            msg.hdr.reserved = 0;
 
-                msg.hdr.type = L2TCP_MSG_L1SCALERS_POLL;
-                msg.hdr.seq = hdr.seq;
-                msg.hdr.len = payload_size;
-                msg.hdr.reserved = 0;
+            if (g_server.verbose > 1) printf("  -> L1SCALERS POLL (%d slots, %u bytes)\n", count, payload_size);
 
-                if (g_server.verbose > 1) printf("  -> L1SCALERS POLL (%d slots, %u bytes)\n", count, payload_size);
+            send_all(g_server.client_fd, &msg, sizeof(l2tcp_header_t) + payload_size);
 
-                send_all(g_server.client_fd, &msg, sizeof(l2tcp_header_t) + payload_size);
-
-                if (g_server.verbose > 2) {
-                    get_now(&t2);
-                    printf("  [DEBUG] L1SCALERS: collect=%.2fms, send=%.2fms, total=%.2fms\n",
-                           TIMESPEC_DIFF_MS(t0, t1), TIMESPEC_DIFF_MS(t1, t2), TIMESPEC_DIFF_MS(t0, t2));
-                }
+            if (g_server.verbose > 2) {
+                get_now(&t2);
+                printf("  [DEBUG] L1SCALERS: collect=%.2fms, send=%.2fms, total=%.2fms\n",
+                       TIMESPEC_DIFF_MS(t0, t1), TIMESPEC_DIFF_MS(t1, t2), TIMESPEC_DIFF_MS(t0, t2));
             }
             break;
         }
@@ -1404,6 +1385,9 @@ int main(int argc, char **argv) {
                 memset(g_server.immutable_masks, 0, sizeof(g_server.immutable_masks));
                 g_server.ramp.active = 0;
                 g_server.is_negotiated = 0;
+                g_failed_slots_monitor = 0;
+                g_failed_slots_config = 0;
+                g_failed_slots_l1scalers = 0;
                 for (int i = 0; i < L2TCP_MAX_ARTIFACTS; i++) {
                     artifact_clear(i);
                 }

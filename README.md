@@ -254,7 +254,7 @@ The `l2trig_asyncua_bridge.py` supports several advanced options:
 - `--slots`: Comma-separated list of slots to enable (e.g., `--slots 1,2,3,13,14`); if omitted, all valid slots (1-9, 13-21) are enabled
 - `--immutable-channels`: Comma-separated list of channels the server should not modify (default: `S21C11,S21C12,S21C13,S21C14,S21C15`). Format: `S<slot>C<channel>` (e.g., `S1C1,S18C15`)
 - `--opcua-endpoint`: OPC UA server endpoint URL (default: `opc.tcp://0.0.0.0:4840/l2trig/`)
-- `--opcua-user`: Username:password for authentication (format: `user:pass`); disables anonymous access
+- `--opcua-user`: Username:password for authentication (format: `user:pass`). Optional: if omitted (the default), the server accepts anonymous connections. If given, anonymous connections are refused and only this username and password are accepted. Note that the server does not configure an encrypted security policy, so the password is sent unencrypted; use it only on a trusted network.
 - `--reconnection-backoff-interval`: Maximum delay between reconnection attempts in seconds (default: 30.0)
 - `--log-level`: Logging verbosity (DEBUG, INFO, WARNING, ERROR; default: INFO)
 - `--log-file`: Optional path to write logs to file

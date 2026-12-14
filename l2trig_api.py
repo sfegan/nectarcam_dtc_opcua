@@ -256,6 +256,20 @@ class ArtifactStatus:
     crc: int
 
 # ============================================================================
+# Exceptions
+# ============================================================================
+
+class L2TCPServerError(RuntimeError):
+    """The server replied with an ERROR message; the TCP connection is still usable."""
+    def __init__(self, code: int, message: str):
+        super().__init__(f"Server error {code}: {message}")
+        self.code = code
+        self.server_message = message
+
+class L2TCPVersionMismatchError(RuntimeError):
+    """Client and server protocol versions differ; the connection has been closed."""
+
+# ============================================================================
 # L2TriggerSystem (TCP Client)
 # ============================================================================
 
@@ -326,29 +340,27 @@ class L2TriggerSystem:
         return self._seq
 
     async def _negotiate_unlocked(self):
-        """Perform version negotiation handshake"""
-        logger.info(f"Negotiating protocol version (client version: {self.PROTOCOL_VERSION})")
-        
-        # 1. Send our version
+        """Perform the HELLO handshake.
+
+        The client and server must speak exactly the same protocol version, since
+        the message layouts are fixed per version. On a mismatch the connection is
+        closed and L2TCPVersionMismatchError is raised; there is no fallback.
+        """
         payload = struct.pack("<H", self.PROTOCOL_VERSION)
         rtype, rpayload = await self._send_recv_unlocked(L2TCPMsgType.HELLO, payload)
-        
-        server_version = struct.unpack("<H", rpayload)[0]
-        logger.info(f"Server protocol version: {server_version}")
 
+        if rtype != L2TCPMsgType.HELLO or len(rpayload) != 2:
+            await self._disconnect_unlocked()
+            raise RuntimeError(f"Invalid HELLO response from server (type {rtype!r}, {len(rpayload)} bytes)")
+
+        server_version = struct.unpack("<H", rpayload)[0]
         if server_version != self.PROTOCOL_VERSION:
-            logger.warning(f"Protocol version mismatch: client={self.PROTOCOL_VERSION}, server={server_version}. Adapting to server.")
-            # 2. Adapt to server version as requested: send HELLO with server's version
-            payload = struct.pack("<H", server_version)
-            rtype, rpayload = await self._send_recv_unlocked(L2TCPMsgType.HELLO, payload)
-            
-            final_version = struct.unpack("<H", rpayload)[0]
-            if final_version != server_version:
-                raise RuntimeError(f"Failed to negotiate version: server keeps changing version! ({server_version} -> {final_version})")
-            
-            logger.info("Negotiation successful (adapted to server)")
-        else:
-            logger.info("Negotiation successful (version match)")
+            await self._disconnect_unlocked()
+            raise L2TCPVersionMismatchError(
+                f"Protocol version mismatch: client={self.PROTOCOL_VERSION}, server={server_version}. "
+                f"Client and server must be built from the same protocol version.")
+
+        logger.info(f"HELLO handshake complete (protocol version {server_version})")
 
     async def _send_recv(self, msg_type: L2TCPMsgType, payload: bytes = b"") -> Tuple[L2TCPMsgType, bytes]:
         async with self._lock:
@@ -396,8 +408,8 @@ class L2TriggerSystem:
 
             if rtype == L2TCPMsgType.ERROR:
                 code = struct.unpack("<H", rpayload[:2])[0]
-                msg = rpayload[2:].decode('ascii').strip('\x00')
-                raise RuntimeError(f"Server error {code}: {msg}")
+                msg = rpayload[2:].decode('ascii', errors='replace').split('\x00', 1)[0]
+                raise L2TCPServerError(code, msg)
 
             return L2TCPMsgType(rtype), rpayload
         except (asyncio.IncompleteReadError, ConnectionError, OSError) as e:

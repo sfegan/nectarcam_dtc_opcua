@@ -1,7 +1,7 @@
 # Python Requirements for L2 Trigger OPC UA Bridge
 
-# OPC UA Server & Client
-asyncua>=1.1.0
+# OPC UA Server & Client (asyncua 2.x requires Python 3.11+)
+asyncua>=2.0.0
 
 # Development and testing
 pytest>=7.0.0
