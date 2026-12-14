@@ -1244,10 +1244,20 @@ def main():
     enabled_slots = None
     if args.slots:
         try:
-            enabled_slots = [int(s.strip()) for s in args.slots.split(",")]
+            enabled_slots = [int(s.strip()) for s in args.slots.split(",") if s.strip()]
         except ValueError:
             logger.error(f"Invalid slots argument: {args.slots}")
             return 1
+        invalid_slots = sorted(set(s for s in enabled_slots if s not in VALID_SLOTS))
+        if invalid_slots:
+            logger.error(f"Invalid slot(s) in --slots: {invalid_slots}; valid slots are {VALID_SLOTS}")
+            return 1
+        if not enabled_slots:
+            logger.error("--slots must list at least one slot")
+            return 1
+        if len(set(enabled_slots)) != len(enabled_slots):
+            logger.warning(f"Ignoring duplicate slots in --slots: {args.slots}")
+        enabled_slots = sorted(set(enabled_slots))
 
     immutable_channels = _parse_immutable_channels(args.immutable_channels)
 
@@ -1284,4 +1294,4 @@ def main():
     asyncio.run(server.start())
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

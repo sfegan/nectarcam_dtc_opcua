@@ -75,25 +75,29 @@ def clip_raw(val: int, max_val: int, name: str = "", unit: str = "", factor: flo
 
 _clip = clip_raw  # Backward compatibility alias
 
+# Physical-to-raw conversions round to the nearest step. Truncating would map a
+# value read back from the hardware (raw * factor) to the step below whenever
+# floating-point error leaves the quotient just under an integer.
+
 def current_ma_to_raw(ma: float) -> Tuple[int, str]:
-    code = int(ma / CURRENT_FACTOR)
+    code = round(ma / CURRENT_FACTOR)
     code, warn = clip_raw(code, LIMIT_CURR_CODE, "current_ma", "mA", CURRENT_FACTOR)
     return code, warn
 
 ma_to_raw = current_ma_to_raw
 
 def delay_ns_to_raw(ns: float) -> Tuple[int, str]:
-    code = int(ns / L1DELAY_FACTOR)
+    code = round(ns / L1DELAY_FACTOR)
     code, warn = clip_raw(code, LIMIT_TRIG_DELAY, "delay_ns", "ns", L1DELAY_FACTOR)
     return code, warn
 
 def mcf_delay_ns_to_raw(ns: float) -> Tuple[int, str]:
-    code = int(ns / MCFDELAY_FACTOR)
+    code = round(ns / MCFDELAY_FACTOR)
     code, warn = clip_raw(code, LIMIT_MCF_DELAY, "mcf_delay_ns", "ns", MCFDELAY_FACTOR)
     return code, warn
 
 def l1_deadtime_ns_to_raw(ns: float) -> Tuple[int, str]:
-    code = int(ns / L1DEADTIME_FACTOR)
+    code = round(ns / L1DEADTIME_FACTOR)
     code, warn = clip_raw(code, LIMIT_L1_DEADTIME, "l1_deadtime_ns", "ns", L1DEADTIME_FACTOR)
     return code, warn
 
@@ -286,6 +290,11 @@ class L2TriggerSystem:
         self._lock = asyncio.Lock()
         self.connect_timeout = connect_timeout
         self.recv_timeout = recv_timeout
+        # Last configuration sent with set_config(). The server resets its
+        # configuration on every new connection, so this is re-applied whenever
+        # _send_recv() reconnects transparently.
+        self.active_mask = 0
+        self._config_payload: Optional[bytes] = None
 
     async def connect(self):
         """Establish connection to the embedded server"""
@@ -333,7 +342,16 @@ class L2TriggerSystem:
                 pass
         self.reader = None
         self.writer = None
-        self.active_mask = 0
+
+    def _abort_unlocked(self):
+        """Drop the connection without awaiting (safe while being cancelled)."""
+        if self.writer:
+            try:
+                self.writer.close()
+            except Exception:
+                pass
+        self.reader = None
+        self.writer = None
 
     def _next_seq(self) -> int:
         self._seq = (self._seq + 1) & 0xFFFF
@@ -367,10 +385,29 @@ class L2TriggerSystem:
             if not self.writer or self.writer.transport.is_closing():
                 await self._connect_unlocked()
                 await self._negotiate_unlocked()
+                # The server starts every connection with no active slots and no
+                # immutable channels: restore the last configuration before
+                # sending anything else.
+                if self._config_payload is not None and msg_type != L2TCPMsgType.SYS_SET_CONFIG:
+                    logger.info("Re-applying slot and immutable-channel configuration after reconnect")
+                    try:
+                        await self._send_recv_unlocked(L2TCPMsgType.SYS_SET_CONFIG, self._config_payload)
+                    except Exception:
+                        await self._disconnect_unlocked()
+                        raise
 
             return await self._send_recv_unlocked(msg_type, payload)
 
     async def _send_recv_unlocked(self, msg_type: L2TCPMsgType, payload: bytes = b"") -> Tuple[L2TCPMsgType, bytes]:
+        try:
+            return await self._exchange_unlocked(msg_type, payload)
+        except asyncio.CancelledError:
+            # Cancelled mid-exchange: the reply may still arrive and would be read
+            # as the answer to the next request, so the stream cannot be reused.
+            self._abort_unlocked()
+            raise
+
+    async def _exchange_unlocked(self, msg_type: L2TCPMsgType, payload: bytes = b"") -> Tuple[L2TCPMsgType, bytes]:
         try:
             seq = self._next_seq()
             header = struct.pack(HEADER_FMT, msg_type, seq, len(payload), 0)
@@ -404,7 +441,10 @@ class L2TriggerSystem:
                     raise RuntimeError(f"Server payload timeout after {self.recv_timeout}s")
 
             if rseq != seq:
-                raise RuntimeError(f"Sequence mismatch: expected {seq}, got {rseq}")
+                # Replies are out of step with requests; every later reply would be
+                # mismatched too, so drop the connection and start afresh.
+                await self._disconnect_unlocked()
+                raise RuntimeError(f"Sequence mismatch: expected {seq}, got {rseq}; connection reset")
 
             if rtype == L2TCPMsgType.ERROR:
                 code = struct.unpack("<H", rpayload[:2])[0]
@@ -434,15 +474,16 @@ class L2TriggerSystem:
         active_mask = 0
         for s in active_slots:
             active_mask |= (1 << s)
-        self.active_mask = active_mask
-        
+
         imm_masks = [0] * 22
         for s, m in immutable_masks.items():
             if 1 <= s <= 21:
                 imm_masks[s] = m
-        
+
         payload = struct.pack("<I" + "H" * 22, active_mask, *imm_masks)
         await self._send_recv(L2TCPMsgType.SYS_SET_CONFIG, payload)
+        self.active_mask = active_mask
+        self._config_payload = payload
 
     async def ramp_power(self, enable: bool):
         """Trigger global power ramp"""
