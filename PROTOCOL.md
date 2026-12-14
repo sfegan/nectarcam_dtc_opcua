@@ -8,7 +8,7 @@ This document describes the binary protocol used for communication between the N
 - **Port:** `4242`
 - **Byte Order:** Little Endian
 - **Current Protocol Version:** `7`
-- **Connection Model:** Single-client: the server accepts one connection at a time; new connections are rejected while the original remains open. The server closes a connection that sends nothing for the inactivity timeout (default 15 s, server option `-c`), so clients must send at least a `KEEPALIVE` within that time.
+- **Connection Model:** Single-client: the server accepts one connection at a time; new connections are rejected while the original remains open. The server closes a connection that sends nothing for the inactivity timeout (default 15 s, server option `-c`), so clients must send at least a `KEEPALIVE` within that time. It also closes a connection whose client stops reading replies for longer than the send timeout (default 1 s, server option `-t`).
 
 ## Protocol Header
 
@@ -256,7 +256,7 @@ Each `L1 Scalers` entry is 68 bytes:
 | 1 | `L2TCP_ERR_PAYLOAD_TOO_LARGE` | Payload size exceeds buffer limits. |
 | 2 | `L2TCP_ERR_UNKNOWN_COMMAND` | Command ID not recognized. |
 | 3 | `L2TCP_ERR_MALFORMED_PAYLOAD` | Payload does not match command requirements. |
-| 4 | `L2TCP_ERR_INVALID_PARAMETER` | Parameter value out of range (e.g., invalid slot). |
+| 4 | `L2TCP_ERR_INVALID_PARAMETER` | Invalid parameter, e.g. slot not active, channel outside 1-15, or (for `CTDB_SET_CH_POWER`, `SET_CH_TRIG` and `SET_CH_DELAY`) the channel is immutable. |
 | 5 | `L2TCP_ERR_HARDWARE_ERROR` | Error communicating with the FPGA/SMC. |
 | 6 | `L2TCP_ERR_NOT_INITIALIZED` | Command sent before a successful `HELLO` version check. |
 | 7 | `L2TCP_ERR_ARTIFACT_INVALID` | Artifact is not verified or is invalid for flashing. |

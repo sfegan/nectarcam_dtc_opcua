@@ -88,6 +88,8 @@ static inline void cta_l2cb_delay_cycles(volatile uint32_t cycles)
 #define ADDR_CTA_L2CB_L1SEL		0x12		// L1 Trigger channel select for masking and up delay adjust
 #define ADDR_CTA_L2CB_L1MSK		0x14		// L1 Trigger mask for channels of selected L2-crate slot
 #define ADDR_CTA_L2CB_L1DEL		0x16		// L1 Trigger Delay in 32.64 ps steps, codes 0..151 (0..4.93 ns)
+#define CTA_L2CB_L1DEL_MAX		0x0097		// Maximum L1 trigger delay code (151)
+#define CTA_L2CB_L1DEL_STEP_PS	32.64		// L1 trigger delay step in ps (151 x 32.64 ps = 4.93 ns)
 #define ADDR_CTA_L2CB_MUTHR		0x18		// Muon threshold, amount of L1s, causing a Muon-trigger,
 #define ADDR_CTA_L2CB_MUDEL		0x20		// Muon trigger window, in multiples of 20ns (3-bit, v14+)
 #define ADDR_CTA_L2CB_L1DT		0x22		// L1 dead time in multiples of 5ns
@@ -406,6 +408,7 @@ static inline uint16_t cta_l2cb_getL1TriggerChannelEnabled(uint16_t _slot, uint1
 }
 
 // set trigger delay for a CTDB trigger cluster/channel
+// delay codes above CTA_L2CB_L1DEL_MAX are clipped to CTA_L2CB_L1DEL_MAX
 // if a set-delay process for the selected channel is ongoing, it waits until complete or timeout
 // returns CTA_L2CB_NO_ERROR on success,
 // returns CTA_L2CB_ERROR_TIMEOUT on timeout error

@@ -59,7 +59,8 @@ static struct {
     int ramp_delay_ms;
     int verbose;
     int client_timeout_ms;   /* Timeout for client inactivity (default 60s) */
-    int recv_timeout_ms;     /* Timeout for recv() operations (default 1s) */
+    int recv_timeout_ms;     /* Timeout for recv() operations (default 10ms) */
+    int send_timeout_ms;     /* Timeout for send() operations (default 1s) */
     
     struct {
         int active;
@@ -211,6 +212,10 @@ static int is_slot_active(int slot) {
     return (g_server.active_slots_mask & (1 << slot)) != 0;
 }
 
+static int is_valid_channel(int ch) {
+    return ch >= 1 && ch <= L2TCP_MAX_CHANNELS;
+}
+
 static int is_ch_immutable(int slot, int ch) {
     if (slot < L2TCP_MIN_SLOT || slot > L2TCP_MAX_SLOT) return 1;
     if (ch < 1 || ch > 15) return 1;
@@ -279,7 +284,9 @@ static int send_all(int fd, const void *buf, size_t len) {
     while (total < len) {
         ssize_t n = send(fd, p + total, len - total, 0);
         if (n <= 0) {
-            if (n < 0) {
+            if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                printf("Send timeout (%dms): client not reading, closing connection\n", g_server.send_timeout_ms);
+            } else if (n < 0) {
                 printf("Send error: %s, closing connection\n", strerror(errno));
             } else {
                 printf("Send returned 0, closing connection\n");
@@ -416,7 +423,7 @@ static int is_polling_msg(uint16_t type) {
 #define LIMIT_MCF_THRESH    0x01FF
 #define LIMIT_MCF_DELAY     0x0007
 #define LIMIT_L1_DEADTIME   0x00FF
-#define LIMIT_TRIG_DELAY    0x0097 // Changed from 0x007F SJF 2026-11-10
+#define LIMIT_TRIG_DELAY    CTA_L2CB_L1DEL_MAX // 0x0097, changed from 0x007F SJF 2026-11-10
 #define LIMIT_CURR_CODE     0x0FFF
 
 static void fill_l2cb_state(l2tcp_payload_l2cb_state_t *p) {
@@ -866,6 +873,10 @@ static void handle_request() {
             l2tcp_payload_ch_ctrl_t *p = (l2tcp_payload_ch_ctrl_t *)buffer;
             if (!is_slot_active(p->slot)) {
                 send_error(hdr.seq, L2TCP_ERR_INVALID_PARAMETER, "Slot not active");
+            } else if (!is_valid_channel(p->channel)) {
+                send_error(hdr.seq, L2TCP_ERR_INVALID_PARAMETER, "Invalid channel");
+            } else if (is_ch_immutable((int)p->slot, (int)p->channel)) {
+                send_error(hdr.seq, L2TCP_ERR_INVALID_PARAMETER, "Channel is immutable");
             } else {
                 int err = handle_ch_power((int)p->slot, (int)p->channel, (int)p->enable);
                 if (err != CTA_L2CB_NO_ERROR) {
@@ -880,6 +891,8 @@ static void handle_request() {
             l2tcp_payload_ch_ctrl_t *p = (l2tcp_payload_ch_ctrl_t *)buffer;
             if (!is_slot_active(p->slot)) {
                 send_error(hdr.seq, L2TCP_ERR_INVALID_PARAMETER, "Slot not active");
+            } else if (!is_valid_channel(p->channel)) {
+                send_error(hdr.seq, L2TCP_ERR_INVALID_PARAMETER, "Invalid channel");
             } else if (is_ch_immutable((int)p->slot, (int)p->channel)) {
                 send_error(hdr.seq, L2TCP_ERR_INVALID_PARAMETER, "Channel is immutable");
             } else {
@@ -896,6 +909,8 @@ static void handle_request() {
             l2tcp_payload_ch_delay_t *p = (l2tcp_payload_ch_delay_t *)buffer;
             if (!is_slot_active(p->slot)) {
                 send_error(hdr.seq, L2TCP_ERR_INVALID_PARAMETER, "Slot not active");
+            } else if (!is_valid_channel(p->channel)) {
+                send_error(hdr.seq, L2TCP_ERR_INVALID_PARAMETER, "Invalid channel");
             } else if (is_ch_immutable((int)p->slot, (int)p->channel)) {
                 send_error(hdr.seq, L2TCP_ERR_INVALID_PARAMETER, "Channel is immutable");
             } else {
@@ -1286,27 +1301,52 @@ static void signal_handler(int sig) {
     g_running = 0;
 }
 
+static void print_usage(const char *prog) {
+    fprintf(stderr,
+        "Usage: %s [-p port] [-d ramp_ms] [-s device] [-c client_timeout_ms]\n"
+        "          [-r recv_timeout_ms] [-t send_timeout_ms] [-v ...]\n", prog);
+}
+
 int main(int argc, char **argv) {
+    /* Line-buffer stdout so log messages appear promptly when it is a pipe or
+       file (e.g. under systemd) rather than a terminal. */
+    setvbuf(stdout, NULL, _IOLBF, 0);
+
     g_server.ramp_delay_ms = 100;      /* Default: 100ms ramp delay */
     g_server.client_timeout_ms = 15000; /* Default: 15s client inactivity timeout */
     g_server.recv_timeout_ms = 10;      /* Default: 10ms recv timeout */
+    g_server.send_timeout_ms = 1000;    /* Default: 1s send timeout */
     int port = L2TCP_PORT;
+    const char *smc_device = NULL;
 
     int opt;
-    while ((opt = getopt(argc, argv, "p:d:s:vc:r:")) != -1) {
+    while ((opt = getopt(argc, argv, "p:d:s:vc:r:t:")) != -1) {
         switch (opt) {
             case 'p': port = atoi(optarg); break;
             case 'd': g_server.ramp_delay_ms = atoi(optarg); break;
-            case 's': smc_open(optarg); break;
+            case 's': smc_device = optarg; break;
             case 'v': g_server.verbose++; break;
             case 'c': g_server.client_timeout_ms = atoi(optarg); break;
             case 'r': g_server.recv_timeout_ms = atoi(optarg); break;
+            case 't': g_server.send_timeout_ms = atoi(optarg); break;
+            default: print_usage(argv[0]); return 1;
         }
     }
-    
-    if (!smc_isOpen()) smc_open(smc_default_device());
+
+    /* Fail at startup if the hardware cannot be accessed, rather than when the
+       first request touches it (the HAL exits on any access to an unopened bus). */
+    if (!smc_device) smc_device = smc_default_device();
+    if (smc_open(smc_device) != ERROR_NONE) {
+        fprintf(stderr, "Cannot open SMC device '%s', exiting\n", smc_device);
+        return 1;
+    }
 
     g_server.listen_fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (g_server.listen_fd < 0) {
+        perror("socket");
+        smc_close();
+        return 1;
+    }
     int val = 1;
     setsockopt(g_server.listen_fd, SOL_SOCKET, SO_REUSEADDR, &val, sizeof(val));
 
@@ -1317,9 +1357,14 @@ int main(int argc, char **argv) {
     
     if (bind(g_server.listen_fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
         perror("bind");
+        smc_close();
         return 1;
     }
-    listen(g_server.listen_fd, 1);
+    if (listen(g_server.listen_fd, 1) < 0) {
+        perror("listen");
+        smc_close();
+        return 1;
+    }
     g_server.client_fd = -1;
 
     /* Setup signal handlers for graceful shutdown */
@@ -1364,7 +1409,9 @@ int main(int argc, char **argv) {
 
         if (FD_ISSET(g_server.listen_fd, &fds)) {
             int new_fd = accept(g_server.listen_fd, NULL, NULL);
-            if (g_server.client_fd != -1) {
+            if (new_fd < 0) {
+                printf("accept failed: %s\n", strerror(errno));
+            } else if (g_server.client_fd != -1) {
                 printf("Rejecting second client\n");
                 close(new_fd);
             } else {
@@ -1375,6 +1422,13 @@ int main(int argc, char **argv) {
                 tv.tv_sec = g_server.recv_timeout_ms / 1000;
                 tv.tv_usec = (g_server.recv_timeout_ms % 1000) * 1000;
                 setsockopt(g_server.client_fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+
+                /* Set socket send timeout, so that a client which stops reading
+                   cannot block the server (and any power ramp in progress):
+                   send_all() closes the connection if a send times out. */
+                tv.tv_sec = g_server.send_timeout_ms / 1000;
+                tv.tv_usec = (g_server.send_timeout_ms % 1000) * 1000;
+                setsockopt(g_server.client_fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
                 
                 /* Disable Nagle algorithm for low latency */
                 int nodelay = 1;

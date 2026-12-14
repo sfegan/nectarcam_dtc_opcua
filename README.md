@@ -59,10 +59,11 @@ Transfer the `l2tcp_server` binary to the ARM board (via `scp`) and run it:
 **Available Options:**
 - `-p <port>` — TCP listening port (default: 4242)
 - `-d <ms>` — Power ramp delay in milliseconds between channels (default: 100ms)
-- `-s <device>` — SMC device path (if not using default)
+- `-s <device>` — SMC device path (default: `/dev/smcbus0`); the server exits with an error if the device cannot be opened
 - `-v` — Verbose logging (repeat for more verbosity)
 - `-c <ms>` — Client inactivity timeout in milliseconds (default: 15000ms)
 - `-r <ms>` — Socket receive timeout in milliseconds (default: 10ms)
+- `-t <ms>` — Socket send timeout in milliseconds (default: 1000ms); a client that stops reading replies is disconnected after this time, so it cannot block the server or a power ramp in progress
 
 ### 4. Start the OPC UA Bridge (Control PC)
 ```bash

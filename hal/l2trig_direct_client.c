@@ -90,6 +90,23 @@ long parse_int(const char* s) {
     return strtol(s, NULL, 0);
 }
 
+// Parse a trigger delay code, clipping values above the maximum.
+// Returns 1 and sets *code on success, 0 (after printing an error) if invalid.
+int parse_delay_code(const char* s, uint16_t* code) {
+    long v = parse_int(s);
+    if (v < 0) {
+        printf("Invalid delay %ld: must be 0-%d\n", v, CTA_L2CB_L1DEL_MAX);
+        return 0;
+    }
+    if (v > CTA_L2CB_L1DEL_MAX) {
+        printf("Delay %ld exceeds maximum, clipped to %d (%.0f ps)\n",
+               v, CTA_L2CB_L1DEL_MAX, CTA_L2CB_L1DEL_MAX * CTA_L2CB_L1DEL_STEP_PS);
+        v = CTA_L2CB_L1DEL_MAX;
+    }
+    *code = (uint16_t)v;
+    return 1;
+}
+
 int parse_bool(const char* s) {
     if (!s) return -1;
     if (strcasecmp(s, "on") == 0 || strcasecmp(s, "true") == 0 || 
@@ -782,12 +799,17 @@ void process_line(char* line) {
         else {
             int slot = parse_int(tokens[1]);
             int ch = parse_int(tokens[2]);
-            if (n > 3) cta_l2cb_setL1TriggerDelay(slot, ch, parse_int(tokens[3]));
-            else {
+            if (n > 3) {
+                uint16_t code;
+                if (parse_delay_code(tokens[3], &code)) {
+                    int err = cta_l2cb_setL1TriggerDelay(slot, ch, code);
+                    if (err != CTA_L2CB_NO_ERROR) printf("Error setting delay: %s\n", cta_l2cb_getErrorString(err));
+                }
+            } else {
                 uint16_t val;
                 int err = cta_l2cb_getL1TriggerDelay_err(slot, ch, &val);
                 if (err == CTA_L2CB_NO_ERROR) {
-                    printf("Slot %d Ch %d Delay: %u (%.0f ps)\n", slot, ch, val, val * 37.0);
+                    printf("Slot %d Ch %d Delay: %u (%.0f ps)\n", slot, ch, val, val * CTA_L2CB_L1DEL_STEP_PS);
                 } else {
                     printf("Slot %d Ch %d Delay: XXXX\n", slot, ch);
                 }
@@ -812,10 +834,12 @@ void process_line(char* line) {
                 printf("\n");
             }
         } else {
-            int val = parse_int(tokens[1]);
-            int slots[] = CTA_L2CB_SLOT_LIST;
-            for (int s = 0; s < CTA_L2CB_SLOT_COUNT; s++) {
-                for (int ch = 1; ch <= 15; ch++) cta_l2cb_setL1TriggerDelay(slots[s], ch, val);
+            uint16_t code;
+            if (parse_delay_code(tokens[1], &code)) {
+                int slots[] = CTA_L2CB_SLOT_LIST;
+                for (int s = 0; s < CTA_L2CB_SLOT_COUNT; s++) {
+                    for (int ch = 1; ch <= 15; ch++) cta_l2cb_setL1TriggerDelay(slots[s], ch, code);
+                }
             }
         }
     } else if (strcmp(cmd, "powermask") == 0) {
