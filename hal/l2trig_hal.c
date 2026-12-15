@@ -1,5 +1,6 @@
 #include <stdint.h>
 #include <stdio.h>
+#include <time.h>
 
 #include "l2trig_hal.h"
 
@@ -11,7 +12,7 @@ ctdb_spi_readwrite_timing_t g_ctdb_spi_timing = {
 
 l1_readwrite_timing_t g_l1_timing = {
     .addressing_wait_iters = 16,  // about 0.2us
-    .timeout_iters = 10  // 20us (more than enough to cover 8.4 us SPI read/write cycle)
+    .busy_timeout_us = 10000  // 10ms: DELAY_BUSY clears only after several L1 signals on the channel
 };
 
 ts_trigger_timing_t g_timestamp_timing = {
@@ -20,18 +21,31 @@ ts_trigger_timing_t g_timestamp_timing = {
     .unchanged_iters = 16
 };
 
+static uint64_t monotonic_us(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000u + (uint64_t)(ts.tv_nsec / 1000);
+}
+
+// Wait for STAT bit 1 (DELAY_BUSY) to clear for the channel selected in L1SEL.
+// Per the L2CB manual (v17, L1MSK/L1DEL description), the bit must be checked
+// before changing a channel's delay; other channels can be set immediately,
+// and readiness requires the occurrence of several L1 signals on the channel.
 int cta_l2cb_l1_wait(void)
 {
-    uint32_t timeout_count = g_l1_timing.timeout_iters;
+    uint64_t t0 = monotonic_us();
     while (testBitVal16(IORD_16DIRECT(BASE_CTA_L2CB, ADDR_CTA_L2CB_STAT), BIT_CTA_L2CB_STAT_DELAY_BUSY))
     {
-        if (--timeout_count == 0) return CTA_L2CB_ERROR_TIMEOUT;
+        if (monotonic_us() - t0 >= g_l1_timing.busy_timeout_us) return CTA_L2CB_ERROR_TIMEOUT;
     }
     return CTA_L2CB_NO_ERROR;
 }
 
 // set trigger delay for a CTDB trigger cluster/channel
-// if a set-delay process for the selected channel is ongoing, it waits until complete or timeout
+// delay codes above CTA_L2CB_L1DEL_MAX are clipped to CTA_L2CB_L1DEL_MAX
+// if a previous delay change on this channel is still in progress (DELAY_BUSY),
+// waits for it to complete; on timeout the delay is not written
 // returns CTA_L2CB_NO_ERROR on success,
 // returns CTA_L2CB_ERROR_TIMEOUT on timeout error
 int cta_l2cb_setL1TriggerDelay(uint16_t _slot, uint16_t _channel, uint16_t _delay)
@@ -42,12 +56,10 @@ int cta_l2cb_setL1TriggerDelay(uint16_t _slot, uint16_t _channel, uint16_t _dela
 	cta_l2cb_l1sel(_slot, _channel);
     cta_l2cb_delay_cycles(g_l1_timing.addressing_wait_iters);
 
-	// wait for completion of previous command and enough delay for next command
-    uint32_t timeout_count = g_l1_timing.timeout_iters;
-    while (testBitVal16(IORD_16DIRECT(BASE_CTA_L2CB, ADDR_CTA_L2CB_STAT), BIT_CTA_L2CB_STAT_SPIBUSY))
-    {
-        if (--timeout_count == 0) return CTA_L2CB_ERROR_TIMEOUT;
-    }
+	// wait for any previous delay change on the selected channel to complete
+	// (was SPIBUSY, which relates to CTDB SPI transfers, not delays; SJF 2026-12-15)
+	int err = cta_l2cb_l1_wait();
+	if (err != CTA_L2CB_NO_ERROR) return err;
 
 	if (_delay > CTA_L2CB_L1DEL_MAX) _delay = CTA_L2CB_L1DEL_MAX; // Limit to maximum delay code SJF 2026-12-14
 	IOWR_16DIRECT(BASE_CTA_L2CB, ADDR_CTA_L2CB_L1DEL, _delay);
@@ -55,9 +67,9 @@ int cta_l2cb_setL1TriggerDelay(uint16_t _slot, uint16_t _channel, uint16_t _dela
 }
 
 // get trigger delay for a CTDB trigger cluster/channel
-// if a set-delay process for the selected channel is ongoing, it waits until complete or timeout
-// returns CTA_L2CB_NO_ERROR on success,
-// returns CTA_L2CB_ERROR_TIMEOUT on timeout error
+// returns the delay value last written for the channel (reading does not need
+// to wait for DELAY_BUSY)
+// returns CTA_L2CB_NO_ERROR on success
 int cta_l2cb_getL1TriggerDelay_err(uint16_t _slot, uint16_t _channel, uint16_t* _delay)
 {
 	if (!_delay) return CTA_L2CB_INVALID_PARAMETER;
@@ -65,15 +77,8 @@ int cta_l2cb_getL1TriggerDelay_err(uint16_t _slot, uint16_t _channel, uint16_t* 
 	if(_channel < CTA_L2CB_CHANNEL_MIN || _channel > CTA_L2CB_CHANNEL_MAX) return CTA_L2CB_INVALID_PARAMETER;
 
 	cta_l2cb_l1sel(_slot, _channel);
+    cta_l2cb_delay_cycles(g_l1_timing.addressing_wait_iters);
 
-	// wait for completion of previous command and enough delay for next command
-    uint32_t timeout_count = g_l1_timing.timeout_iters;
-    while (testBitVal16(IORD_16DIRECT(BASE_CTA_L2CB, ADDR_CTA_L2CB_STAT), BIT_CTA_L2CB_STAT_SPIBUSY))
-    {
-        if (--timeout_count == 0) return CTA_L2CB_ERROR_TIMEOUT;
-    }
-
-	// get delay
 	*_delay = IORD_16DIRECT(BASE_CTA_L2CB, ADDR_CTA_L2CB_L1DEL);
 	return CTA_L2CB_NO_ERROR;
 }

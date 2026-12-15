@@ -541,9 +541,9 @@ void process_line(char* line) {
                        g_ctdb_spi_timing.addressing_wait_iters, 
                        g_ctdb_spi_timing.readwrite_wait_iters, 
                        g_ctdb_spi_timing.timeout_iters);
-                printf("  L1:    addressing=%u, timeout=%u\n", 
+                printf("  L1:    addressing=%u, busy_timeout=%u us\n", 
                        g_l1_timing.addressing_wait_iters, 
-                       g_l1_timing.timeout_iters);
+                       g_l1_timing.busy_timeout_us);
                 printf("  TS:    edge=%u, latch=%u, unchanged=%u\n", 
                        g_timestamp_timing.edge_delay_iters, 
                        g_timestamp_timing.latch_delay_iters,
@@ -558,10 +558,10 @@ void process_line(char* line) {
                         g_ctdb_spi_timing.timeout_iters = parse_int(tokens[4]);
                     }
                 } else if (strcmp(type, "l1") == 0 || strcmp(type, "delay") == 0) {
-                    if (n < 4) printf("Usage: timing l1 <addressing> <timeout>\n");
+                    if (n < 4) printf("Usage: timing l1 <addressing> <busy_timeout_us>\n");
                     else {
                         g_l1_timing.addressing_wait_iters = parse_int(tokens[2]);
-                        g_l1_timing.timeout_iters = parse_int(tokens[3]);
+                        g_l1_timing.busy_timeout_us = parse_int(tokens[3]);
                     }
                 } else if (strcmp(type, "ts") == 0) {
                     if (n < 4) printf("Usage: timing ts <edge> <latch> [unchanged]\n");

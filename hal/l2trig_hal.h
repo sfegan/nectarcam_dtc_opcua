@@ -47,7 +47,7 @@ CEXTERN ctdb_spi_readwrite_timing_t g_ctdb_spi_timing;
 
 typedef struct {
 	uint32_t addressing_wait_iters;
-    uint32_t timeout_iters;
+    uint32_t busy_timeout_us;	// max wait for DELAY_BUSY to clear before setting a delay
 } l1_readwrite_timing_t;
 
 CEXTERN l1_readwrite_timing_t g_l1_timing;
@@ -407,21 +407,27 @@ static inline uint16_t cta_l2cb_getL1TriggerChannelEnabled(uint16_t _slot, uint1
 	return testBitVal16(IORD_16DIRECT(BASE_CTA_L2CB, ADDR_CTA_L2CB_L1MSK), _channel);
 }
 
+// wait for STAT bit 1 (DELAY_BUSY) to clear for the channel selected in L1SEL,
+// for up to g_l1_timing.busy_timeout_us
+// returns CTA_L2CB_NO_ERROR when clear, CTA_L2CB_ERROR_TIMEOUT on timeout
+CEXTERN int cta_l2cb_l1_wait(void);
+
 // set trigger delay for a CTDB trigger cluster/channel
 // delay codes above CTA_L2CB_L1DEL_MAX are clipped to CTA_L2CB_L1DEL_MAX
-// if a set-delay process for the selected channel is ongoing, it waits until complete or timeout
+// if a previous delay change on this channel is still in progress (DELAY_BUSY),
+// it waits until complete or timeout; on timeout the delay is not written.
+// Per the L2CB manual, DELAY_BUSY clears only after several L1 signals on the
+// channel, and other channels can be set without waiting.
 // returns CTA_L2CB_NO_ERROR on success,
 // returns CTA_L2CB_ERROR_TIMEOUT on timeout error
 CEXTERN int cta_l2cb_setL1TriggerDelay(uint16_t _slot, uint16_t _channel, uint16_t _delay);
 
 // get trigger delay for a CTDB trigger cluster/channel
-// if a set-delay process for the selected channel is ongoing, it waits until complete or timeout
-// returns CTA_L2CB_NO_ERROR on success,
-// returns CTA_L2CB_ERROR_TIMEOUT on timeout error
+// returns the delay value last written for the channel
+// returns CTA_L2CB_NO_ERROR on success
 CEXTERN int cta_l2cb_getL1TriggerDelay_err(uint16_t _slot, uint16_t _channel, uint16_t* _delay);
 
 // get trigger delay for a CTDB trigger cluster/channel
-// if a set-delay process for the selected channel is ongoing, it waits until complete or timeout
 // returns delay value that has been set last time
 static inline uint16_t cta_l2cb_getL1TriggerDelay(uint16_t _slot, uint16_t _channel)
 {
