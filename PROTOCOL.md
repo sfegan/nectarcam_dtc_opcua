@@ -168,13 +168,13 @@ Used for various setters (MCF Enable, Thresholds, etc.).
 | 2 | `curr_limit_min` | `uint16` | Minimum current limit code (0.485 mA steps, 0-4095). |
 | 4 | `curr_limit_max` | `uint16` | Maximum current limit code (0.485 mA steps, 0-4095). |
 
-### 7a. Slot Control (`L2TCP_MSG_L2CB_SET_BUSY_ENABLE_SLOT`)
+### 8. Slot Control (`L2TCP_MSG_L2CB_SET_BUSY_ENABLE_SLOT`)
 | Offset | Field | Type | Description |
 | :--- | :--- | :--- | :--- |
 | 0 | `slot` | `uint16` | Slot number (1-9, 13-21). |
 | 2 | `enable` | `uint16` | 1 = BUSY enabled, 0 = BUSY disabled. |
 
-### 8. Monitoring Data (`L2TCP_MSG_CTDB_GET_MONITORING` Response)
+### 9. Monitoring Data (`L2TCP_MSG_CTDB_GET_MONITORING` Response)
 | Offset | Field | Type | Description |
 | :--- | :--- | :--- | :--- |
 | 0 | `slot` | `uint16` | Slot number. |
@@ -186,7 +186,7 @@ Used for various setters (MCF Enable, Thresholds, etc.).
 | 40 | `ctrl` | `uint16` | CTDB control register summary; bit `0x2000` indicates L1 scalers are active. |
 | 42 | `stat` | `uint16` | CTDB status register summary. |
 
-### 9. CTDB Config (`L2TCP_MSG_CTDB_GET_CONFIG` Response)
+### 10. CTDB Config (`L2TCP_MSG_CTDB_GET_CONFIG` Response)
 | Offset | Field | Type | Description |
 | :--- | :--- | :--- | :--- |
 | 0 | `slot` | `uint16` | Slot number. |
@@ -196,25 +196,25 @@ Used for various setters (MCF Enable, Thresholds, etc.).
 | 8 | `trig_enabled_mask`| `uint16` | Bitmask of enabled triggers. |
 | 10 | `trig_delays` | `uint16[15]`| Delay codes for the 15 channels (32.64 ps steps). |
 
-### 10. Batch Monitoring (`L2TCP_MSG_BATCH_MONITOR_ALL` Response)
+### 11. Batch Monitoring (`L2TCP_MSG_BATCH_MONITOR_ALL` Response)
 | Offset | Field | Type | Description |
 | :--- | :--- | :--- | :--- |
 | 0 | `count` | `uint16` | Number of monitoring entries (see [Batch Replies](#batch-replies-and-failing-boards)). |
 | 2 | `entries` | `Monitoring[]` | Array of `Monitoring Data` payloads (44 bytes each). |
 
-### 11. Fast Poll (`L2TCP_MSG_FAST_POLL` Response)
+### 12. Fast Poll (`L2TCP_MSG_FAST_POLL` Response)
 | Offset | Field | Type | Description |
 | :--- | :--- | :--- | :--- |
 | 0 | `l2cb` | `L2CB State` | Full `L2CB State` payload (40 bytes). |
 | 40 | `monitor` | `Batch Mon` | Full `Batch Monitoring` payload. |
 
-### 12. Batch Config (`L2TCP_MSG_SLOW_POLL` Response)
+### 13. Batch Config (`L2TCP_MSG_SLOW_POLL` Response)
 | Offset | Field | Type | Description |
 | :--- | :--- | :--- | :--- |
 | 0 | `count` | `uint16` | Number of config entries (see [Batch Replies](#batch-replies-and-failing-boards)). |
 | 2 | `entries` | `Config[]` | Array of `CTDB Config` payloads (40 bytes each). |
 
-### 13. L1 Scalers Poll (`L2TCP_MSG_L1SCALERS_POLL` Response)
+### 14. L1 Scalers Poll (`L2TCP_MSG_L1SCALERS_POLL` Response)
 | Offset | Field | Type | Description |
 | :--- | :--- | :--- | :--- |
 | 0 | `count` | `uint32` | Number of L1 scaler entries (see [Batch Replies](#batch-replies-and-failing-boards)). |
