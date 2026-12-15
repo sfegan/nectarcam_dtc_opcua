@@ -25,6 +25,7 @@ from l2trig_api import (
     MAX_L1_DEADTIME_NS,
     MCFDELAY_FACTOR,
     L1DEADTIME_FACTOR,
+    LIMIT_BUSY_TIMEOUT,
 )
 
 
@@ -829,6 +830,143 @@ class ControlPanel(tk.Frame):
                 self.l1_scaler_enabled_var.set(False)
 
 
+class ClockBusyPanel(tk.Frame):
+    """Clock, L1A and BUSY timeout status and controls (L2CB firmware 032+)"""
+
+    GOOD, BAD, WARN, UNKNOWN = "#1a9e1a", "#d01c1c", "#e07b00", "#888888"
+
+    # (variable, label, value that is good); a True value of a flag whose
+    # good value is False is shown as bad
+    INDICATORS = [
+        ("CrateTIBClockLocked", "PLL locked", True),
+        ("CrateClockOutputsRunning", "Clock outputs", True),
+        ("CrateClockPPSAligned", "PPS aligned", True),
+        ("CratePPSPhaseError", "PPS phase err", False),
+        ("CrateClockLockLost", "Lock lost", False),
+        ("CrateTIBBusyStuck", "TIB busy stuck", False),
+        ("CrateBusyTimeoutError", "BUSY timeout", False),
+    ]
+
+    def __init__(self, parent, opcua_client, **kwargs):
+        super().__init__(parent, **kwargs)
+        self.opcua_client = opcua_client
+        self.indicator_labels: Dict[str, tk.Label] = {}
+        self.init_ui()
+
+    def init_ui(self):
+        frame = ttk.Frame(self, padding=5)  # the tab gives the title
+        frame.pack(fill=tk.X, padx=2, pady=2)
+        frame.columnconfigure(0, weight=1)
+        frame.columnconfigure(1, weight=1)
+
+        # Active clock source (from STAT, follows the setting after switch-over)
+        self.source_label = tk.Label(frame, text="● Clock: --", fg=self.UNKNOWN, anchor=tk.W)
+        self.source_label.grid(row=0, column=0, sticky=tk.W)
+
+        # Status indicators, two per row
+        for i, (var, text, _good) in enumerate(self.INDICATORS, start=1):
+            lbl = tk.Label(frame, text=f"● {text}", fg=self.UNKNOWN, anchor=tk.W)
+            lbl.grid(row=i // 2, column=i % 2, sticky=tk.W)
+            self.indicator_labels[var] = lbl
+        row = (len(self.INDICATORS) + 1 + 1) // 2
+
+        ttk.Separator(frame, orient=tk.HORIZONTAL).grid(row=row, column=0, columnspan=2, sticky=tk.EW, pady=3)
+        row += 1
+
+        self.clock_local_var = tk.BooleanVar()
+        ttk.Checkbutton(frame, text="Local clock (test mode)", variable=self.clock_local_var,
+                        command=self.on_clock_local_changed).grid(row=row, column=0, columnspan=2, sticky=tk.W, pady=1)
+        row += 1
+        self.backloop_var = tk.BooleanVar()
+        ttk.Checkbutton(frame, text="L1A back-loop (test mode)", variable=self.backloop_var,
+                        command=self.on_backloop_changed).grid(row=row, column=0, columnspan=2, sticky=tk.W, pady=1)
+        row += 1
+        self.busy_seq_var = tk.BooleanVar()
+        ttk.Checkbutton(frame, text="L1A / BUSY sequence", variable=self.busy_seq_var,
+                        command=self.on_busy_seq_changed).grid(row=row, column=0, columnspan=2, sticky=tk.W, pady=1)
+        row += 1
+
+        ttk.Label(frame, text="BUSY timeout (µs):").grid(row=row, column=0, sticky=tk.W, pady=1)
+        self.busy_timeout_var = tk.IntVar(value=0)
+        spin = ttk.Spinbox(frame, from_=0, to=LIMIT_BUSY_TIMEOUT, increment=1,
+                           textvariable=self.busy_timeout_var, width=6, command=self.on_busy_timeout_changed)
+        spin.grid(row=row, column=1, sticky=tk.EW, pady=1)
+        spin.bind('<Return>', lambda e: self.on_busy_timeout_changed())
+        row += 1
+
+        ttk.Button(frame, text="Clear BUSY Timeout Error",
+                   command=self.on_clear_busy_timeout).grid(row=row, column=0, columnspan=2, sticky=tk.EW, pady=1)
+
+    def _call(self, method, *args):
+        self.opcua_client.run_async(self.opcua_client.call_method(method, *args))
+
+    def on_clock_local_changed(self):
+        local = self.clock_local_var.get()
+        if local and not messagebox.askyesno(
+                "Switch to Local Clock (Test Mode)",
+                "This switches the camera clock and PPS from the TIB to the L2CB's local "
+                "oscillator. The CTDB clock and PPS outputs are muted for up to ~1 s during "
+                "the switch-over.\n\nOnly use this for testing without a TIB. Continue?",
+                icon='warning'):
+            self.clock_local_var.set(False)
+            return
+        self._call("SetClockSourceLocal", local)
+
+    def on_backloop_changed(self):
+        enabled = self.backloop_var.get()
+        if enabled and not messagebox.askyesno(
+                "Enable L1A Back-loop (Test Mode)",
+                "This generates the L1A sent to the modules from the camera trigger "
+                "inside the L2CB, instead of taking it from the TIB.\n\n"
+                "Only use this for testing without a TIB. Continue?",
+                icon='warning'):
+            self.backloop_var.set(False)
+            return
+        self._call("SetL1ABackloopEnabled", enabled)
+
+    def on_busy_seq_changed(self):
+        self._call("SetL1ABusySequenceEnabled", self.busy_seq_var.get())
+
+    def on_busy_timeout_changed(self):
+        try:
+            value = float(self.busy_timeout_var.get())
+        except (tk.TclError, ValueError):
+            return
+        self._call("SetBusyTimeout", value)
+
+    def on_clear_busy_timeout(self):
+        self._call("ClearBusyTimeoutError")
+
+    def _set_indicator(self, lbl: tk.Label, value, good_value):
+        if value is None:
+            lbl.config(fg=self.UNKNOWN)
+        else:
+            lbl.config(fg=self.GOOD if bool(value) == good_value else self.BAD)
+
+    def update_from_data(self, var_name: str, value):
+        for var, _text, good in self.INDICATORS:
+            if var_name == var:
+                self._set_indicator(self.indicator_labels[var], value, good)
+                return
+        if var_name == "CrateActiveClockSourceLocal":
+            if value is None:
+                self.source_label.config(text="● Clock: --", fg=self.UNKNOWN)
+            elif value:
+                self.source_label.config(text="● Clock: LOCAL", fg=self.WARN)
+            else:
+                self.source_label.config(text="● Clock: TIB", fg=self.GOOD)
+        elif value is None:
+            return
+        elif var_name == "CrateClockSourceLocal":
+            self.clock_local_var.set(bool(value))
+        elif var_name == "CrateL1ABackloopEnabled":
+            self.backloop_var.set(bool(value))
+        elif var_name == "CrateL1ABusySequenceEnabled":
+            self.busy_seq_var.set(bool(value))
+        elif var_name == "CrateBusyTimeout":
+            self.busy_timeout_var.set(int(round(value)))
+
+
 class StatusPanel(tk.Frame):
     """Status display panel"""
     
@@ -872,7 +1010,58 @@ class StatusPanel(tk.Frame):
         ttk.Label(crate_frame, text="Trigger Enabled:").grid(row=5, column=0, sticky=tk.W, pady=1)
         self.trigger_label = ttk.Label(crate_frame, text="--")
         self.trigger_label.grid(row=5, column=1, sticky=tk.W, pady=1)
-    
+
+        # Summary of the clock, test modes and BUSY timeout (details on the
+        # Clock & BUSY tab)
+        ttk.Label(crate_frame, text="Clock:").grid(row=6, column=0, sticky=tk.W, pady=1)
+        self.clock_label = tk.Label(crate_frame, text="--", fg=ClockBusyPanel.UNKNOWN)
+        self.clock_label.grid(row=6, column=1, sticky=tk.W, pady=1)
+
+        ttk.Label(crate_frame, text="L1A / BUSY:").grid(row=7, column=0, sticky=tk.W, pady=1)
+        self.busy_label = tk.Label(crate_frame, text="--", fg=ClockBusyPanel.UNKNOWN)
+        self.busy_label.grid(row=7, column=1, sticky=tk.W, pady=1)
+
+        self.clock_state: Dict[str, object] = {}
+
+    _CLOCK_SUMMARY_VARS = {
+        "CrateActiveClockSourceLocal", "CrateTIBClockLocked", "CrateClockOutputsRunning",
+        "CrateClockPPSAligned", "CratePPSPhaseError", "CrateClockLockLost",
+        "CrateClockSourceLocal", "CrateL1ABackloopEnabled",
+        "CrateBusyTimeoutError", "CrateTIBBusyStuck",
+    }
+
+    def _update_clock_summary(self):
+        s = self.clock_state
+        good, bad, warn, unknown = ClockBusyPanel.GOOD, ClockBusyPanel.BAD, ClockBusyPanel.WARN, ClockBusyPanel.UNKNOWN
+
+        # Clock: active source (LOCAL is a test mode) and any problems
+        if s.get("CrateActiveClockSourceLocal") is None:
+            self.clock_label.config(text="--", fg=unknown)
+        else:
+            local = s["CrateActiveClockSourceLocal"] or s.get("CrateClockSourceLocal")
+            source = "LOCAL (test)" if local else "TIB"
+            problems = []
+            if s.get("CrateClockLockLost"): problems.append("lock lost")
+            elif s.get("CrateTIBClockLocked") is False: problems.append("PLL unlocked")
+            if s.get("CrateClockOutputsRunning") is False: problems.append("muted")
+            elif s.get("CrateClockPPSAligned") is False: problems.append("PPS not aligned")
+            if s.get("CratePPSPhaseError"): problems.append("PPS phase error")
+            if problems:
+                self.clock_label.config(text=f"{source}: {', '.join(problems)}", fg=bad)
+            else:
+                self.clock_label.config(text=f"{source}, OK", fg=warn if local else good)
+
+        # L1A / BUSY: back-loop test mode, latched BUSY timeout, TIB stuck busy
+        if s.get("CrateBusyTimeoutError") is None:
+            self.busy_label.config(text="--", fg=unknown)
+        else:
+            problems = []
+            if s["CrateBusyTimeoutError"]: problems.append("BUSY TIMEOUT")
+            if s.get("CrateTIBBusyStuck"): problems.append("TIB STUCK")
+            notes = problems + (["back-loop (test)"] if s.get("CrateL1ABackloopEnabled") else [])
+            colour = bad if problems else (warn if notes else good)
+            self.busy_label.config(text=", ".join(notes) if notes else "OK", fg=colour)
+
     def update_from_data(self, var_name: str, value):
         """Update status displays from OPC UA data"""
         if var_name == "CrateFirmwareRevision":
@@ -909,6 +1098,10 @@ class StatusPanel(tk.Frame):
         
         elif var_name == "CrateNumTriggerEnabledModules":
             self.trigger_label.config(text=str(value) if value is not None else "--")
+
+        elif var_name in self._CLOCK_SUMMARY_VARS:
+            self.clock_state[var_name] = None if value is None else bool(value)
+            self._update_clock_summary()
 
     def _update_tib_label(self):
         # Hysteresis for Hz/kHz switching (2.0 kHz / 1.2 kHz)
@@ -953,6 +1146,7 @@ class MainWindow:
         self.module_matrix = None
         self.control_panel = None
         self.status_panel = None
+        self.clock_panel = None
 
         self.init_ui()
 
@@ -1016,16 +1210,21 @@ class MainWindow:
 
         c2.columnconfigure(0, weight=1)
         c2.rowconfigure(0, weight=0)  # Status panel - fixed height
-        c2.rowconfigure(1, weight=0)  # Controls panel - fixed height
+        c2.rowconfigure(1, weight=0)  # Controls tabs - fixed height
         c2.rowconfigure(2, weight=1)  # Log panel - takes remaining space
 
         # Status Panel
         self.status_panel = StatusPanel(c2, self.opcua_client)
         self.status_panel.grid(row=0, column=0, sticky=tk.EW, pady=(0, 2))
 
-        # Control Panel - No scrollbar
-        self.control_panel = ControlPanel(c2, self.opcua_client)
-        self.control_panel.grid(row=1, column=0, sticky=tk.NSEW, pady=2)
+        # Control and Clock & BUSY panels share the space as tabs (the Status
+        # panel shows a summary of the clock and BUSY state at all times)
+        self.control_tabs = ttk.Notebook(c2)
+        self.control_tabs.grid(row=1, column=0, sticky=tk.NSEW, pady=2)
+        self.control_panel = ControlPanel(self.control_tabs, self.opcua_client)
+        self.control_tabs.add(self.control_panel, text="Controls")
+        self.clock_panel = ClockBusyPanel(self.control_tabs, self.opcua_client)
+        self.control_tabs.add(self.clock_panel, text="Clock & BUSY", sticky=tk.N + tk.EW)
 
         # Log Panel
         log_frame = ttk.LabelFrame(c2, text="System Log")
@@ -1203,6 +1402,8 @@ class MainWindow:
             self.control_panel.update_from_data(var_name, value)
         if self.status_panel:
             self.status_panel.update_from_data(var_name, value)
+        if self.clock_panel:
+            self.clock_panel.update_from_data(var_name, value)
     
     def on_close(self):
         """Handle window close"""
