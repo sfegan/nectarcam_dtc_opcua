@@ -29,6 +29,7 @@ from l2trig_api import (
     MAX_MCF_DELAY_NS,
     MAX_L1_DEADTIME_NS,
     MAX_MCF_THRESH,
+    LIMIT_BUSY_TIMEOUT,
 )
 
 # ============================================================================
@@ -69,6 +70,20 @@ class SystemState:
         self.l1_deadtime_ns = 0.0
         self.conn_uptime_ms = 0.0
         self.conn_downtime_ms = 0.0
+
+        # Clock, L1A and BUSY timeout (L2CB firmware 032+)
+        self.clock_local = False
+        self.l1a_backloop = False
+        self.l1a_busy_seq = False
+        self.busy_timeout_us = 0.0
+        self.active_clock_local = False
+        self.pll_locked = False
+        self.clock_outputs_running = False
+        self.clock_pps_aligned = False
+        self.pps_phase_error = False
+        self.clock_lock_lost = False
+        self.tib_busy_stuck = False
+        self.busy_timeout_error = False
         
         # Per-Board stats (Arrays)
         self.board_slots = []
@@ -162,6 +177,19 @@ class L2TrigTUI:
             s.l1_deadtime_ns = await read("CrateL1Deadtime")
             s.conn_uptime_ms = await read("device_connection_uptime")
             s.conn_downtime_ms = await read("device_connection_downtime")
+
+            s.clock_local = await read("CrateClockSourceLocal")
+            s.l1a_backloop = await read("CrateL1ABackloopEnabled")
+            s.l1a_busy_seq = await read("CrateL1ABusySequenceEnabled")
+            s.busy_timeout_us = await read("CrateBusyTimeout")
+            s.active_clock_local = await read("CrateActiveClockSourceLocal")
+            s.pll_locked = await read("CrateTIBClockLocked")
+            s.clock_outputs_running = await read("CrateClockOutputsRunning")
+            s.clock_pps_aligned = await read("CrateClockPPSAligned")
+            s.pps_phase_error = await read("CratePPSPhaseError")
+            s.clock_lock_lost = await read("CrateClockLockLost")
+            s.tib_busy_stuck = await read("CrateTIBBusyStuck")
+            s.busy_timeout_error = await read("CrateBusyTimeoutError")
             
             s.board_slots = await read("BoardSlotId") or []
             s.board_fw = await read("BoardFirmwareRevision") or []
@@ -222,6 +250,7 @@ class L2TrigTUI:
         curses.init_pair(4, curses.COLOR_WHITE, curses.COLOR_RED)    # ERR status
         curses.init_pair(5, curses.COLOR_BLACK, curses.COLOR_WHITE)  # Selection / Coordinate highlight
         curses.init_pair(6, curses.COLOR_CYAN, curses.COLOR_BLACK)   # Header / Labels
+        curses.init_pair(7, curses.COLOR_YELLOW, curses.COLOR_BLACK) # Test mode active
         
         # 1. Header Zone
         conn_str = "CONNECTED" if s.device_connected else "DISCONNECTED"
@@ -236,6 +265,7 @@ class L2TrigTUI:
         mcf_str = f"MCF: {'ON' if s.mcf_enabled else 'OFF'} (Thr: {s.mcf_threshold}, Del: {s.mcf_delay_ns:.0f}ns)"
         tib_str = f"Glitch: {'ON' if s.glitch_enabled else 'OFF'} | TIB Block: {'ON' if s.tib_block_enabled else 'OFF'} | Deadtime: {s.l1_deadtime_ns:.0f}ns"
         stdscr.addstr(2, 0, f"{mcf_str} | {tib_str}")
+        self._draw_clock_line(stdscr, 3, w)
         
         if not s.board_slots:
             stdscr.addstr(5, 0, "Waiting for initial data...")
@@ -398,6 +428,7 @@ class L2TrigTUI:
             menu_lines = [
                 "Global: [P/p] All Pwr ON/OFF, [T/t] All Trig, [L/l] L1 Scalers, [B/b] All Busy, [M/m] MCF, [R] Reset TIB, [E] Emergency",
                 "Params: [</>] MCF Thr, [{/}] MCF Delay, [+/-] L1 Deadtime",
+                "Clock : [G/g] Local clock (test), [A/a] L1A back-loop (test), [S/s] L1A/BUSY seq, [U/u] [V/v] BUSY timeout +/-1, +/-10us, [Z] Clear timeout",
                 f"Module: S{slot_id:02d} C{self.sel_chan:02d} | [O/o] Pwr, [Y/y] Trig, [D/d] Delay, [I/i] Immutable",
                 f"Board : S{slot_id:02d}     | [K/k] TIB busy enabled, [N/n] Current min, [X/x] Current max",
                 "Menu:   [c] Cycle View, [q] Quit"
@@ -405,6 +436,45 @@ class L2TrigTUI:
             for i, line in enumerate(menu_lines):
                 if y_menu + i < h:
                     stdscr.addstr(y_menu + i, 0, line[:w-1], curses.color_pair(6))
+
+    def _draw_clock_line(self, stdscr, y, w):
+        """Draw the clock / L1A / BUSY status line as coloured segments."""
+        s = self.state
+        good = curses.color_pair(2)
+        bad = curses.color_pair(4) | curses.A_BOLD
+        test = curses.color_pair(7) | curses.A_BOLD
+        dim = curses.A_DIM
+
+        def flag(text, ok):
+            return (text, good if ok else bad)
+
+        segments = [
+            ("Clock: ", curses.A_NORMAL),
+            ("LOCAL(test)" if s.active_clock_local else "TIB", test if s.active_clock_local else good),
+        ]
+        if bool(s.clock_local) != bool(s.active_clock_local):
+            segments.append((f"->{'LOCAL' if s.clock_local else 'TIB'}", test))
+        segments += [
+            (" ", curses.A_NORMAL), flag("PLL", s.pll_locked and not s.clock_lock_lost),
+            (" ", curses.A_NORMAL), flag("OUT" if s.clock_outputs_running else "MUTED", s.clock_outputs_running),
+            (" ", curses.A_NORMAL), flag("PPS", s.clock_pps_aligned and not s.pps_phase_error),
+            (" | L1A: ", curses.A_NORMAL),
+            ("BACKLOOP(test)" if s.l1a_backloop else "TIB", test if s.l1a_backloop else good),
+            (" BusySeq: ", curses.A_NORMAL),
+            ("ON" if s.l1a_busy_seq else "off", good if s.l1a_busy_seq else dim),
+            (f" Timeout: {s.busy_timeout_us or 0:.0f}us ", curses.A_NORMAL),
+            flag("BUSY-TIMEOUT" if s.busy_timeout_error else "ok", not s.busy_timeout_error),
+        ]
+        if s.tib_busy_stuck:
+            segments += [(" ", curses.A_NORMAL), ("TIB-BUSY-STUCK", bad)]
+
+        x = 0
+        for text, attr in segments:
+            if x >= w - 1:
+                break
+            text = text[:w - 1 - x]
+            stdscr.addstr(y, x, text, attr)
+            x += len(text)
 
     async def handle_input(self, stdscr):
         stdscr.nodelay(True)
@@ -445,6 +515,19 @@ class L2TrigTUI:
             elif ch == ord('M'): await self.call("SetMCFEnabled", True); self._redraw_event.set()
             elif ch == ord('m'): await self.call("SetMCFEnabled", False); self._redraw_event.set()
             elif ch == ord('R'): await self.call("ResetTIBEventCount"); self._redraw_event.set()
+
+            # Clock, L1A and BUSY timeout (test modes need the uppercase key to turn on)
+            elif ch == ord('G'): await self.call("SetClockSourceLocal", True); self._redraw_event.set()
+            elif ch == ord('g'): await self.call("SetClockSourceLocal", False); self._redraw_event.set()
+            elif ch == ord('A'): await self.call("SetL1ABackloopEnabled", True); self._redraw_event.set()
+            elif ch == ord('a'): await self.call("SetL1ABackloopEnabled", False); self._redraw_event.set()
+            elif ch == ord('S'): await self.call("SetL1ABusySequenceEnabled", True); self._redraw_event.set()
+            elif ch == ord('s'): await self.call("SetL1ABusySequenceEnabled", False); self._redraw_event.set()
+            elif ch in (ord('U'), ord('u'), ord('V'), ord('v')):
+                step = {ord('U'): 1, ord('u'): -1, ord('V'): 10, ord('v'): -10}[ch]
+                timeout = min(LIMIT_BUSY_TIMEOUT, max(0, round(s.busy_timeout_us or 0) + step))
+                await self.call("SetBusyTimeout", float(timeout)); self._redraw_event.set()
+            elif ch == ord('Z'): await self.call("ClearBusyTimeoutError"); self._redraw_event.set()
             
             # Matrix Cycle
             elif ch == ord('c'):
