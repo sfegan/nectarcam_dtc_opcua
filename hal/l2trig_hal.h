@@ -92,6 +92,8 @@ static inline void cta_l2cb_delay_cycles(volatile uint32_t cycles)
 #define CTA_L2CB_L1DEL_STEP_PS	32.64		// L1 trigger delay step in ps (151 x 32.64 ps = 4.93 ns)
 #define ADDR_CTA_L2CB_MUTHR		0x18		// Muon threshold, amount of L1s, causing a Muon-trigger,
 #define ADDR_CTA_L2CB_MUDEL		0x20		// Muon trigger window, in multiples of 20ns (3-bit, v14+)
+#define CTA_L2CB_MUDEL_MAX		0x0007		// Maximum MCF delay code (7 x 20 ns = 140 ns)
+#define CTA_L2CB_MUDEL_STEP_NS	20.0		// MCF delay step in ns
 #define ADDR_CTA_L2CB_L1DT		0x22		// L1 dead time in multiples of 5ns
 #define ADDR_CTA_L2CB_TIBEVCT   0x24        // TIB event count (removed in v027+)
 #define ADDR_CTA_L2CB_BSYMSKL   0x26        // BUSY enable for CTDB slots 1 to 9 (L2-crate, left side), bit0=slot1
@@ -275,12 +277,14 @@ static inline void cta_l2cb_setMCFThreshold(uint16_t _threshold)
 
 static inline uint16_t cta_l2cb_getMCFDelay()
 {
-	return IORD_16DIRECT(BASE_CTA_L2CB, ADDR_CTA_L2CB_MUDEL) & 0x000F;
+	return IORD_16DIRECT(BASE_CTA_L2CB, ADDR_CTA_L2CB_MUDEL) & 0x0007; // 3-bit register (manual v17) SJF 2026-12-15
 }
 
+// set MCF delay (muon trigger window); codes above CTA_L2CB_MUDEL_MAX are clipped
 static inline void cta_l2cb_setMCFDelay(uint16_t _delay)
 {
-	IOWR_16DIRECT(BASE_CTA_L2CB, ADDR_CTA_L2CB_MUDEL, _delay & 0x000F);
+	if (_delay > CTA_L2CB_MUDEL_MAX) _delay = CTA_L2CB_MUDEL_MAX;
+	IOWR_16DIRECT(BASE_CTA_L2CB, ADDR_CTA_L2CB_MUDEL, _delay);
 }
 
 // ***** Helper Functions to set and get L1 deadtime (L1DT) parameter

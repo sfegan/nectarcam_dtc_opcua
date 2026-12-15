@@ -538,7 +538,7 @@ smc_driver_error_t smc_open(const char* devname)
         /* L2CB registers - defaults from User Manual */
         emulated_driver.state->registers[ADDR_CTA_L2CB_CTRL >> 1] = 0x3001;   /* Default CTRL */
         emulated_driver.state->registers[ADDR_CTA_L2CB_MUTHR >> 1] = 0x0014;  /* MCF threshold = 20 */
-        emulated_driver.state->registers[ADDR_CTA_L2CB_MUDEL >> 1] = 0x000A;  /* MCF delay = 50ns */
+        emulated_driver.state->registers[ADDR_CTA_L2CB_MUDEL >> 1] = 0x0002;  /* MCF delay = 40ns */
         emulated_driver.state->registers[ADDR_CTA_L2CB_L1DT >> 1] = 0x0003;   /* L1 deadtime = 15ns */
         emulated_driver.state->registers[ADDR_CTA_L2CB_FREV >> 1] = DEFAULT_FIRMWARE_REV;
         

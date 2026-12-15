@@ -421,7 +421,7 @@ static int is_polling_msg(uint16_t type) {
 
 /* --- Hardware Limits --- */
 #define LIMIT_MCF_THRESH    0x01FF
-#define LIMIT_MCF_DELAY     0x0007
+#define LIMIT_MCF_DELAY     CTA_L2CB_MUDEL_MAX
 #define LIMIT_L1_DEADTIME   0x00FF
 #define LIMIT_TRIG_DELAY    CTA_L2CB_L1DEL_MAX // 0x0097, changed from 0x007F SJF 2026-11-10
 #define LIMIT_CURR_CODE     0x0FFF

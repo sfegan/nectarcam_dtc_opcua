@@ -748,10 +748,20 @@ void process_line(char* line) {
         if (n > 1) cta_l2cb_setMCFThreshold(parse_int(tokens[1]));
         else printf("MCF Threshold: %u (L1 counts)\n", cta_l2cb_getMCFThreshold());
     } else if (strcmp(cmd, "mcfdel") == 0) {
-        if (n > 1) cta_l2cb_setMCFDelay(parse_int(tokens[1]));
-        else {
+        if (n > 1) {
+            long v = parse_int(tokens[1]);
+            if (v < 0) printf("Invalid MCF delay %ld: must be 0-%d\n", v, CTA_L2CB_MUDEL_MAX);
+            else {
+                if (v > CTA_L2CB_MUDEL_MAX) {
+                    printf("MCF delay %ld exceeds maximum, clipped to %d (%.0f ns)\n",
+                           v, CTA_L2CB_MUDEL_MAX, CTA_L2CB_MUDEL_MAX * CTA_L2CB_MUDEL_STEP_NS);
+                    v = CTA_L2CB_MUDEL_MAX;
+                }
+                cta_l2cb_setMCFDelay((uint16_t)v);
+            }
+        } else {
             uint16_t val = cta_l2cb_getMCFDelay();
-            printf("MCF Delay: %u (%.1f ns)\n", val, val * 5.0);
+            printf("MCF Delay: %u (%.0f ns)\n", val, val * CTA_L2CB_MUDEL_STEP_NS);
         }
     } else if (strcmp(cmd, "deadtime") == 0) {
         if (n > 1) cta_l2cb_setL1Deadtime(parse_int(tokens[1]));
