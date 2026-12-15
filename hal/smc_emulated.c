@@ -43,9 +43,11 @@
 #define ADDR_CTA_L2CB_TIBCAMTCTH  0x30
 #define ADDR_CTA_L2CB_TIBEVENTCTL 0x32
 #define ADDR_CTA_L2CB_TIBEVENTCTH 0x34
+#define ADDR_CTA_L2CB_BUSY_TIMEOUT 0x36
 #define ADDR_CTA_L2CB_FREV    0xFE
 
 /* Control register bits */
+#define BIT_CTRL_CLOCK_SOURCE_LOCAL 1
 #define BIT_CTRL_CT_CLEAR     14
 #define BIT_CTRL_LATCH_TS     15
 
@@ -53,6 +55,17 @@
 #define BIT_STAT_SPIBUSY      0
 #define BIT_STAT_DELAY_BUSY   1
 #define BIT_STAT_TIB_BUSY     2
+#define BIT_STAT_CLK_PPS_ALIGNED     4
+#define BIT_STAT_CLK_OUTPUTS_RUNNING 6
+#define BIT_STAT_TIB_CLK_LOCKED      7
+#define BIT_STAT_CLOCK_SOURCE_LOCAL  8
+#define BIT_STAT_BUSY_TIMEOUT        10
+
+/* After a clock source change the CTDB clock/PPS outputs are muted until the
+   PLL has relocked and the next PPS has arrived (up to about 1.1 s) */
+#define CLOCK_SWITCH_MUTE_US  1100000
+static struct timespec g_clock_switch_time;
+static int g_clock_switch_pending = 0;
 
 /* Default firmware revision */
 #define DEFAULT_FIRMWARE_REV  0x0021
@@ -310,6 +323,10 @@ static void update_dynamic_state(void)
         }
         
         if (new_out > 0) {
+            /* With BUSY_TIMEOUT = 0 the FEB-BUSY must already be on when the L1A
+               is checked, which the emulated FEBs never manage: flag a timeout */
+            if ((emulated_driver.state->registers[ADDR_CTA_L2CB_BUSY_TIMEOUT >> 1] & 0xFF) == 0)
+                emulated_driver.state->registers[ADDR_CTA_L2CB_STAT >> 1] |= (1 << BIT_STAT_BUSY_TIMEOUT);
             emulated_driver.state->tib.out_counter += new_out;
             emulated_driver.state->registers[ADDR_CTA_L2CB_TIBEVENTCTL >> 1] = (uint16_t)(emulated_driver.state->tib.out_counter & 0xFFFF);
             emulated_driver.state->registers[ADDR_CTA_L2CB_TIBEVENTCTH >> 1] = (uint16_t)((emulated_driver.state->tib.out_counter >> 16) & 0xFFFF);
@@ -368,12 +385,39 @@ static unsigned short get_stat_register(void)
     if (emulated_driver.state->delay_state.busy) 
         stat |= (1 << BIT_STAT_DELAY_BUSY);
     /* TIB_BUSY is always 0 in simulation (could be made configurable) */
+
+    /* Clock status: healthy (TIB clock present, PLL locked, outputs aligned),
+       except that outputs are muted for a while after a clock source change */
+    int local = (emulated_driver.state->registers[ADDR_CTA_L2CB_CTRL >> 1] >> BIT_CTRL_CLOCK_SOURCE_LOCAL) & 1;
+    if (g_clock_switch_pending &&
+        check_operation_complete(&g_clock_switch_time, CLOCK_SWITCH_MUTE_US)) {
+        g_clock_switch_pending = 0;
+    }
+    stat |= (1 << BIT_STAT_TIB_CLK_LOCKED);
+    if (g_clock_switch_pending) {
+        /* Muted: active source not yet switched */
+        if (!local) stat |= (1 << BIT_STAT_CLOCK_SOURCE_LOCAL);
+    } else {
+        stat |= (1 << BIT_STAT_CLK_PPS_ALIGNED) | (1 << BIT_STAT_CLK_OUTPUTS_RUNNING);
+        if (local) stat |= (1 << BIT_STAT_CLOCK_SOURCE_LOCAL);
+    }
+
+    /* Sticky BUSY timeout flag, kept in the (otherwise unused) STAT slot */
+    stat |= emulated_driver.state->registers[ADDR_CTA_L2CB_STAT >> 1] & (1 << BIT_STAT_BUSY_TIMEOUT);
     
     return stat;
 }
 
 static void handle_ctrl_write(unsigned short value, unsigned short old_value)
 {
+    /* Clock source change: mute the clock outputs for a while */
+    if ((value ^ old_value) & (1 << BIT_CTRL_CLOCK_SOURCE_LOCAL)) {
+        clock_gettime(CLOCK_MONOTONIC, &g_clock_switch_time);
+        g_clock_switch_pending = 1;
+        printf("[SMC_EMU] Clock source switched to %s\n",
+               (value & (1 << BIT_CTRL_CLOCK_SOURCE_LOCAL)) ? "local oscillator" : "TIB");
+    }
+
     /* Check for 0->1 transition on bit 15 (timestamp latch) */
     if ((value & 0x8000) && !(old_value & 0x8000)) {
         update_dynamic_state();
@@ -536,10 +580,11 @@ smc_driver_error_t smc_open(const char* devname)
         emulated_driver.state->magic = SMC_EMU_MAGIC;
         
         /* L2CB registers - defaults from User Manual */
-        emulated_driver.state->registers[ADDR_CTA_L2CB_CTRL >> 1] = 0x3001;   /* Default CTRL */
+        emulated_driver.state->registers[ADDR_CTA_L2CB_CTRL >> 1] = 0x3000;   /* Default CTRL (power-on value) */
         emulated_driver.state->registers[ADDR_CTA_L2CB_MUTHR >> 1] = 0x0014;  /* MCF threshold = 20 */
         emulated_driver.state->registers[ADDR_CTA_L2CB_MUDEL >> 1] = 0x0002;  /* MCF delay = 40ns */
         emulated_driver.state->registers[ADDR_CTA_L2CB_L1DT >> 1] = 0x0003;   /* L1 deadtime = 15ns */
+        emulated_driver.state->registers[ADDR_CTA_L2CB_BUSY_TIMEOUT >> 1] = 0x0001; /* BUSY timeout = 1 us */
         emulated_driver.state->registers[ADDR_CTA_L2CB_FREV >> 1] = DEFAULT_FIRMWARE_REV;
         
         /* Initialize per-slot L1 trigger configuration */
@@ -691,8 +736,12 @@ void smc_wr16(unsigned int _addr, unsigned short _value)
     if (_addr < (MAX_L2CB_REGISTERS << 1)) {
         unsigned short old_value = emulated_driver.state->registers[_addr >> 1];
         
-        /* Update register array */
-        emulated_driver.state->registers[_addr >> 1] = _value;
+        /* Update register array (STAT is read-only apart from the RWC BUSY
+           timeout bit, which is cleared by writing 1) */
+        if (_addr == ADDR_CTA_L2CB_STAT)
+            emulated_driver.state->registers[_addr >> 1] = old_value & ~(_value & (1 << BIT_STAT_BUSY_TIMEOUT));
+        else
+            emulated_driver.state->registers[_addr >> 1] = _value;
         
         /* Handle special register side-effects */
         if (_addr == ADDR_CTA_L2CB_CTRL) {

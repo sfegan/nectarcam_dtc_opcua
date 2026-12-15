@@ -47,6 +47,13 @@ struct named_reg l2cb_regs[] = {
     {"TIBEVCT", ADDR_CTA_L2CB_TIBEVCT},
     {"BSYMSKL", ADDR_CTA_L2CB_BSYMSKL},
     {"BSYMSKR", ADDR_CTA_L2CB_BSYMSKR},
+    {"BSYSTATL", ADDR_CTA_L2CB_BSYSTATL},
+    {"BSYSTATR", ADDR_CTA_L2CB_BSYSTATR},
+    {"TIBCAMTCTL", ADDR_CTA_L2CB_TIBCAMTCTL},
+    {"TIBCAMTCTH", ADDR_CTA_L2CB_TIBCAMTCTH},
+    {"TIBEVENTCTL", ADDR_CTA_L2CB_TIBEVENTCTL},
+    {"TIBEVENTCTH", ADDR_CTA_L2CB_TIBEVENTCTH},
+    {"BUSY_TIMEOUT", ADDR_CTA_L2CB_BUSY_TIMEOUT},
     {"FREV",  ADDR_CTA_L2CB_FREV}
 };
 
@@ -473,6 +480,12 @@ void print_help() {
     printf("  l2cb_fw               : Get L2CB firmware revision\n");
     printf("  ts                    : Get L2CB timestamp\n");
     printf("  state                 : Get L2CB control state\n");
+    printf("  stat                  : Get L2CB status register (clock, PPS, BUSY timeout)\n");
+    printf("  clocksrc <tib|local>  : Select clock/PPS source (local = QOSC2 test mode)\n");
+    printf("  backloop <on|off>     : Set L1A back-loop from trigger-up (test mode)\n");
+    printf("  busyseq <on|off>      : Set L1A / FEB-BUSY sequence enabled\n");
+    printf("  busytimeout [us]      : Get or set BUSY timeout (1us/step, 0-255)\n");
+    printf("  clearbusyto           : Clear the sticky BUSY timeout flag\n");
     printf("  mcf <on|off>          : Set MCF enabled\n");
     printf("  glitch <on|off>       : Set busy glitch filter enabled\n");
     printf("  tibblock <on|off>     : Set TIB trigger busy block enabled\n");
@@ -622,6 +635,53 @@ void process_line(char* line) {
         printf("MCF Enabled: %s\n", bool_to_str(mcf));
         printf("Busy Glitch Filter Enabled: %s\n", bool_to_str(glitch));
         printf("TIB Trigger Busy Block Enabled: %s\n", bool_to_str(tib));
+        uint16_t ctrl = cta_l2cb_getControlRegister();
+        printf("Clock Source: %s\n", testBitVal16(ctrl, BIT_CTA_L2CB_CTRL_CLOCK_SOURCE_LOCAL) ? "LOCAL (QOSC2, test mode)" : "TIB");
+        printf("L1A Back-loop Enabled: %s\n", bool_to_str(testBitVal16(ctrl, BIT_CTA_L2CB_CTRL_L1A_BACKLOOP)));
+        printf("L1A Busy Sequence Enabled: %s\n", bool_to_str(testBitVal16(ctrl, BIT_CTA_L2CB_CTRL_L1A_BUSY_SEQUENCE)));
+        printf("BUSY Timeout: %u us\n", cta_l2cb_getBusyTimeout());
+    } else if (strcmp(cmd, "stat") == 0) {
+        uint16_t st = cta_l2cb_getStatusRegister();
+        printf("L2CB STAT: 0x%04X\n", st);
+        printf("  TIB Busy Stuck:          %s\n", bool_to_str(testBitVal16(st, BIT_CTA_L2CB_STAT_TIB_BUSY_STUCK)));
+        printf("  TIB Spare 0:             %s\n", bool_to_str(testBitVal16(st, BIT_CTA_L2CB_STAT_TIB_SPARE0)));
+        printf("  Clock Aligned to PPS:    %s\n", bool_to_str(testBitVal16(st, BIT_CTA_L2CB_STAT_CLK_PPS_ALIGNED)));
+        printf("  PPS Phase Error:         %s\n", bool_to_str(testBitVal16(st, BIT_CTA_L2CB_STAT_PPS_PHASE_ERROR)));
+        printf("  Clock Outputs Running:   %s\n", bool_to_str(testBitVal16(st, BIT_CTA_L2CB_STAT_CLK_OUTPUTS_RUNNING)));
+        printf("  TIB Clock PLL Locked:    %s\n", bool_to_str(testBitVal16(st, BIT_CTA_L2CB_STAT_TIB_CLK_LOCKED)));
+        printf("  Active Clock Source:     %s\n", testBitVal16(st, BIT_CTA_L2CB_STAT_CLOCK_SOURCE_LOCAL) ? "LOCAL (QOSC2)" : "TIB");
+        printf("  Clock Lock Lost (>200ms): %s\n", bool_to_str(testBitVal16(st, BIT_CTA_L2CB_STAT_CLK_LOCK_LOST)));
+        printf("  BUSY Timeout Error:      %s\n", bool_to_str(testBitVal16(st, BIT_CTA_L2CB_STAT_BUSY_TIMEOUT)));
+    } else if (strcmp(cmd, "clocksrc") == 0) {
+        if (n < 2 || (strcasecmp(tokens[1], "tib") != 0 && strcasecmp(tokens[1], "local") != 0))
+            printf("Usage: clocksrc <tib|local>\n");
+        else {
+            int local = strcasecmp(tokens[1], "local") == 0;
+            cta_l2cb_setClockSourceLocal(local);
+            printf("Clock source set to %s; CTDB clock/PPS muted until relocked (up to ~1.1 s)\n", local ? "LOCAL" : "TIB");
+        }
+    } else if (strcmp(cmd, "backloop") == 0) {
+        int b = n < 2 ? -1 : parse_bool(tokens[1]);
+        if (b < 0) printf("Usage: backloop <on|off>\n");
+        else cta_l2cb_setL1ABackloopEnabled(b);
+    } else if (strcmp(cmd, "busyseq") == 0) {
+        int b = n < 2 ? -1 : parse_bool(tokens[1]);
+        if (b < 0) printf("Usage: busyseq <on|off>\n");
+        else cta_l2cb_setL1ABusySequenceEnabled(b);
+    } else if (strcmp(cmd, "busytimeout") == 0) {
+        if (n > 1) {
+            long v = parse_int(tokens[1]);
+            if (v < 0) printf("Invalid BUSY timeout %ld: must be 0-%d\n", v, CTA_L2CB_BUSY_TIMEOUT_MAX);
+            else {
+                if (v > CTA_L2CB_BUSY_TIMEOUT_MAX) {
+                    printf("BUSY timeout %ld exceeds maximum, clipped to %d us\n", v, CTA_L2CB_BUSY_TIMEOUT_MAX);
+                    v = CTA_L2CB_BUSY_TIMEOUT_MAX;
+                }
+                cta_l2cb_setBusyTimeout((uint16_t)v);
+            }
+        } else printf("BUSY Timeout: %u us\n", cta_l2cb_getBusyTimeout());
+    } else if (strcmp(cmd, "clearbusyto") == 0) {
+        cta_l2cb_clearBusyTimeoutError();
     } else if (strcmp(cmd, "mcf") == 0) {
         if (n < 2) printf("Usage: mcf <on|off>\n");
         else cta_l2cb_setMCFEnabled(parse_bool(tokens[1]));
@@ -1121,7 +1181,7 @@ void process_line(char* line) {
         } else {
             for(unsigned i = 0; i < sizeof(l2cb_regs)/sizeof(l2cb_regs[0]); i++) {
                 uint16_t val = IORD_16DIRECT(BASE_CTA_L2CB, l2cb_regs[i].addr);
-                printf("0x%02X %-10s : 0x%04X\n", l2cb_regs[i].addr, l2cb_regs[i].name, val);
+                printf("0x%02X %-12s : 0x%04X\n", l2cb_regs[i].addr, l2cb_regs[i].name, val);
             }
         }
         printf("\n");

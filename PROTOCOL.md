@@ -7,7 +7,7 @@ This document describes the binary protocol used for communication between the N
 - **Transport:** TCP/IP
 - **Port:** `4242`
 - **Byte Order:** Little Endian
-- **Current Protocol Version:** `7`
+- **Current Protocol Version:** `8` (v8 added the L2CB clock, L1A and BUSY timeout controls of L2CB firmware 032+)
 - **Connection Model:** Single-client: the server accepts one connection at a time; new connections are rejected while the original remains open. The server closes a connection that sends nothing for the inactivity timeout (default 15 s, server option `-c`), so clients must send at least a `KEEPALIVE` within that time. It also closes a connection whose client stops reading replies for longer than the send timeout (default 1 s, server option `-t`).
 
 ## Protocol Header
@@ -60,6 +60,7 @@ Since the configuration is lost whenever the connection closes, a client that re
 | MCF delay | 20 ns | 0-7 | 0-140 ns |
 | L1 deadtime | 5 ns | 0-255 | 0-1275 ns |
 | MCF threshold | 1 module | 0-511 | |
+| BUSY timeout | 1 µs | 0-255 | 0-255 µs |
 | L2CB timestamp | 8 ns (125 MHz clock) | 48-bit | |
 
 ## Batch Replies and Failing Boards
@@ -92,6 +93,11 @@ The single-slot requests `CTDB_GET_MONITORING` and `CTDB_GET_CONFIG` return `L2T
 | `0x18` | `L2TCP_MSG_L2CB_SET_BUSY_ENABLE_SLOT`| Set Busy Enable for Slot. | `Slot Ctrl` | `ACK` |
 | `0x19` | `L2TCP_MSG_L2CB_RESET_TIB_COUNT`| Reset TIB Event Count. | None | `ACK` |
 | `0x1A` | `L2TCP_MSG_L2CB_SET_L1SCALERS_EN`| Enable/disable L1 scaler counters on all slots. | `uint16` (1/0) | `ACK` |
+| `0x1B` | `L2TCP_MSG_L2CB_SET_CLOCK_SOURCE`| Select clock/PPS source: 1 = local oscillator QOSC2 (test mode), 0 = TIB. CTDB clock/PPS outputs are muted during the switch-over (up to ~1.1 s). | `uint16` (1/0) | `ACK` |
+| `0x1C` | `L2TCP_MSG_L2CB_SET_L1A_BACKLOOP`| L1A back-loop: 1 = L1A generated from the up-going trigger (test mode), 0 = L1A from the TIB. | `uint16` (1/0) | `ACK` |
+| `0x1D` | `L2TCP_MSG_L2CB_SET_L1A_BUSY_SEQ`| L1A / FEB-BUSY sequence: 1 = forward an L1A only after the previous L1A's FEB-BUSY cycle completed within the BUSY timeout. | `uint16` (1/0) | `ACK` |
+| `0x1E` | `L2TCP_MSG_L2CB_SET_BUSY_TIMEOUT`| Set BUSY timeout (max time between L1A and FEB-BUSY). | `uint16` (µs, 0-255) | `ACK` |
+| `0x1F` | `L2TCP_MSG_L2CB_CLEAR_BUSY_TIMEOUT`| Clear the sticky BUSY timeout flag (STAT bit 10). | None | `ACK` |
 | `0x20` | `L2TCP_MSG_CTDB_SET_CH_POWER` | Set Channel Power. | `Channel Ctrl` | `ACK` |
 | `0x21` | `L2TCP_MSG_CTDB_SET_CH_TRIG` | Set Channel Trigger. | `Channel Ctrl` | `ACK` |
 | `0x22` | `L2TCP_MSG_CTDB_SET_CH_DELAY` | Set Channel Delay. | `Channel Delay` | `ACK` |
@@ -139,11 +145,13 @@ Used for various setters (MCF Enable, Thresholds, etc.).
 | 16 | `tib_input_count` | `uint32` | 32-bit TIB camera input counter. |
 | 20 | `tib_output_count`| `uint32` | 32-bit TIB event output (L1A) counter. |
 | 24 | `fw_rev` | `uint16` | Firmware revision (bits 15..0). |
-| 26 | `ctrl_state` | `uint16` | Summarized control state bits. |
+| 26 | `ctrl_state` | `uint16` | Control state bits: 0 MCF enabled, 1 busy glitch filter, 2 TIB trigger busy block, 3 clock source local (test), 4 L1A back-loop (test), 5 L1A / FEB-BUSY sequence. |
 | 28 | `mcf_threshold` | `uint16` | MCF Threshold setting (amount of L1s). |
 | 30 | `mcf_delay` | `uint16` | MCF Delay window (multiples of 20ns, v14+). |
 | 32 | `l1_deadtime` | `uint16` | L1 Deadtime setting (multiples of 5ns). |
-| 34 | `reserved` | `uint16` | Padding for 32-bit alignment. |
+| 34 | `stat` | `uint16` | Raw L2CB STAT register: bit 2 TIB busy stuck, 3 TIB_SPARE_0, 4 clock aligned to PPS, 5 PPS phase error (sticky), 6 clock/PPS outputs running, 7 TIB clock PLL locked, 8 active clock source local, 9 no stable PLL lock > 200 ms, 10 BUSY timeout (sticky). |
+| 36 | `busy_timeout` | `uint16` | BUSY timeout in µs. |
+| 38 | `reserved` | `uint16` | Padding for 32-bit alignment. |
 
 ### 5. Channel Control (`L2TCP_MSG_CTDB_SET_CH_POWER` / `SET_CH_TRIG`)
 | Offset | Field | Type | Description |
@@ -203,8 +211,8 @@ Used for various setters (MCF Enable, Thresholds, etc.).
 ### 11. Fast Poll (`L2TCP_MSG_FAST_POLL` Response)
 | Offset | Field | Type | Description |
 | :--- | :--- | :--- | :--- |
-| 0 | `l2cb` | `L2CB State` | Full `L2CB State` payload (36 bytes). |
-| 36 | `monitor` | `Batch Mon` | Full `Batch Monitoring` payload. |
+| 0 | `l2cb` | `L2CB State` | Full `L2CB State` payload (40 bytes). |
+| 40 | `monitor` | `Batch Mon` | Full `Batch Monitoring` payload. |
 
 ### 12. Batch Config (`L2TCP_MSG_SLOW_POLL` Response)
 | Offset | Field | Type | Description |
@@ -265,19 +273,19 @@ Each `L1 Scalers` entry is 68 bytes:
 
 ## Example Exchange (Hex)
 
-This example shows a client connecting (Version 7), configuring the standard slots (1-9 and 13-21), setting no immutable channels, and starting a power ramp.
+This example shows a client connecting (Version 8), configuring the standard slots (1-9 and 13-21), setting no immutable channels, and starting a power ramp.
 
 ### 1. HELLO Handshake
-**Client -> Server** (Type: 0x07, Seq: 1, Len: 2, Ver: 7)
-`07 00 01 00 02 00 00 00 07 00`
+**Client -> Server** (Type: 0x07, Seq: 1, Len: 2, Ver: 8)
+`07 00 01 00 02 00 00 00 08 00`
 - `07 00`: Type (HELLO)
 - `01 00`: Seq (1)
 - `02 00`: Len (2)
 - `00 00`: Reserved
-- `07 00`: Payload (Version 7)
+- `08 00`: Payload (Version 8)
 
-**Server -> Client** (Type: 0x07, Seq: 1, Len: 2, Ver: 7)
-`07 00 01 00 02 00 00 00 07 00`
+**Server -> Client** (Type: 0x07, Seq: 1, Len: 2, Ver: 8)
+`07 00 01 00 02 00 00 00 08 00`
 
 ### 2. Configure System Slots
 Standard slots are 1-9 (0x000003FE) and 13-21 (0x003FE000). Total mask: `0x003FE3FE`.

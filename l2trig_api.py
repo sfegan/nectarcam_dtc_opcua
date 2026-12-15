@@ -32,6 +32,7 @@ LIMIT_MCF_DELAY     = 0x0007  # 3-bit for v14+ (was 0x000F)
 LIMIT_L1_DEADTIME   = 0x00FF  # 8-bit (255)
 LIMIT_TRIG_DELAY    = 0x0097  # 151 (was 0x007F)
 LIMIT_CURR_CODE     = 0x0FFF  # 12-bit (4095)
+LIMIT_BUSY_TIMEOUT  = 0x00FF  # 8-bit, 1 us steps (255 us)
 
 # --- Conversion Factors (Physical units per raw step) ---
 CURRENT_FACTOR          = 0.485    # mA per ADC count
@@ -55,6 +56,20 @@ MAX_MCF_THRESH      = LIMIT_MCF_THRESH
 L2CB_CTRL_MCF_EN        = 0x0001
 L2CB_CTRL_GLITCH_EN     = 0x0002
 L2CB_CTRL_TIB_BLOCK_EN  = 0x0004
+L2CB_CTRL_CLOCK_SOURCE_LOCAL = 0x0008   # v8: clock/PPS from local oscillator (test mode)
+L2CB_CTRL_L1A_BACKLOOP       = 0x0010   # v8: L1A from trigger-up (test mode)
+L2CB_CTRL_L1A_BUSY_SEQUENCE  = 0x0020   # v8: L1A / FEB-BUSY sequence
+
+# L2CB STAT register bits (raw register, reported in protocol v8+)
+L2CB_STAT_TIB_BUSY_STUCK        = 1 << 2
+L2CB_STAT_TIB_SPARE0            = 1 << 3
+L2CB_STAT_CLK_PPS_ALIGNED       = 1 << 4
+L2CB_STAT_PPS_PHASE_ERROR       = 1 << 5
+L2CB_STAT_CLK_OUTPUTS_RUNNING   = 1 << 6
+L2CB_STAT_TIB_CLK_LOCKED        = 1 << 7
+L2CB_STAT_CLOCK_SOURCE_LOCAL    = 1 << 8
+L2CB_STAT_CLK_LOCK_LOST         = 1 << 9
+L2CB_STAT_BUSY_TIMEOUT          = 1 << 10
 CTDB_CTRL_L1SCALER_EN   = 0x2000
 
 # ============================================================================
@@ -121,6 +136,9 @@ def raw_to_l1_deadtime_ns(raw: int) -> float:
 def raw_to_uptime_ns(raw: int) -> int:
     return int(raw * L2CB_TIMESTAMP_TICK_NS)
 
+# L2CB state payload (L2CB_GET_STATE reply and start of FAST_POLL reply)
+L2CB_STATE_FORMAT = "<QIIIIHHHHHHHH"
+
 class L2TCPMsgType(IntEnum):
     ACK                 = 0x00
     ERROR               = 0xFF
@@ -142,6 +160,11 @@ class L2TCPMsgType(IntEnum):
     L2CB_SET_BUSY_ENABLE_SLOT = 0x18
     L2CB_RESET_TIB_COUNT = 0x19
     L2CB_SET_L1SCALERS_EN = 0x1A
+    L2CB_SET_CLOCK_SOURCE = 0x1B
+    L2CB_SET_L1A_BACKLOOP = 0x1C
+    L2CB_SET_L1A_BUSY_SEQ = 0x1D
+    L2CB_SET_BUSY_TIMEOUT = 0x1E
+    L2CB_CLEAR_BUSY_TIMEOUT = 0x1F
     CTDB_SET_CH_POWER   = 0x20
     CTDB_SET_CH_TRIG    = 0x21
     CTDB_SET_CH_DELAY   = 0x22
@@ -204,6 +227,20 @@ class L2CBStatus:
     tib_output_count: int     # 32-bit output counter (v5+)
     busy_mask: int
     busy_stuck: int
+    # Protocol v8 (L2CB firmware 032+)
+    clock_source_local: bool = False         # CTRL: clock/PPS from local oscillator (test mode)
+    l1a_backloop_enabled: bool = False       # CTRL: L1A from trigger-up (test mode)
+    l1a_busy_sequence_enabled: bool = False  # CTRL: L1A / FEB-BUSY sequence
+    busy_timeout_us: int = 0                 # BUSY_TIMEOUT register
+    status_raw: int = 0                      # raw STAT register
+    tib_busy_stuck: bool = False             # STAT bit 2
+    clock_pps_aligned: bool = False          # STAT bit 4
+    pps_phase_error: bool = False            # STAT bit 5 (sticky until next PLL lock)
+    clock_outputs_running: bool = False      # STAT bit 6
+    tib_clock_locked: bool = False           # STAT bit 7
+    active_clock_source_local: bool = False  # STAT bit 8
+    clock_lock_lost: bool = False            # STAT bit 9
+    busy_timeout_error: bool = False         # STAT bit 10 (sticky, cleared by clear_busy_timeout_error)
 
     @classmethod
     def disconnected(cls) -> 'L2CBStatus':
@@ -278,7 +315,7 @@ class L2TCPVersionMismatchError(RuntimeError):
 # ============================================================================
 
 class L2TriggerSystem:
-    PROTOCOL_VERSION = 7
+    PROTOCOL_VERSION = 8
 
     def __init__(self, host: str = "127.0.0.1", port: int = DEFAULT_PORT, 
                  connect_timeout: float = 5.0, recv_timeout: float = 5.0):
@@ -507,8 +544,10 @@ class L2TriggerSystem:
     # --- L2CB Controls ---
 
     def _parse_l2cb(self, data: bytes) -> L2CBStatus:
-        # ts(u64), bmask(u32), bstuck(u32), tib_in(u32), tib_out(u32), fw(u16), ctrl(u16), thresh(u16), delay(u16), dt(u16), res(u16)
-        ts, bmask, bstuck, tib_in, tib_out, fw, ctrl, thresh, delay, dt, _ = struct.unpack("<QIIIIHHHHHH", data)
+        # ts(u64), bmask(u32), bstuck(u32), tib_in(u32), tib_out(u32), fw(u16), ctrl(u16), thresh(u16),
+        # delay(u16), dt(u16), stat(u16), busy_timeout(u16), res(u16)
+        ts, bmask, bstuck, tib_in, tib_out, fw, ctrl, thresh, delay, dt, stat, busy_to, _ = \
+            struct.unpack(L2CB_STATE_FORMAT, data)
         
         return L2CBStatus(
             firmware_version=fw,
@@ -522,7 +561,20 @@ class L2TriggerSystem:
             tib_input_count=tib_in,
             tib_output_count=tib_out,
             busy_mask=bmask,
-            busy_stuck=bstuck
+            busy_stuck=bstuck,
+            clock_source_local=bool(ctrl & L2CB_CTRL_CLOCK_SOURCE_LOCAL),
+            l1a_backloop_enabled=bool(ctrl & L2CB_CTRL_L1A_BACKLOOP),
+            l1a_busy_sequence_enabled=bool(ctrl & L2CB_CTRL_L1A_BUSY_SEQUENCE),
+            busy_timeout_us=busy_to,
+            status_raw=stat,
+            tib_busy_stuck=bool(stat & L2CB_STAT_TIB_BUSY_STUCK),
+            clock_pps_aligned=bool(stat & L2CB_STAT_CLK_PPS_ALIGNED),
+            pps_phase_error=bool(stat & L2CB_STAT_PPS_PHASE_ERROR),
+            clock_outputs_running=bool(stat & L2CB_STAT_CLK_OUTPUTS_RUNNING),
+            tib_clock_locked=bool(stat & L2CB_STAT_TIB_CLK_LOCKED),
+            active_clock_source_local=bool(stat & L2CB_STAT_CLOCK_SOURCE_LOCAL),
+            clock_lock_lost=bool(stat & L2CB_STAT_CLK_LOCK_LOST),
+            busy_timeout_error=bool(stat & L2CB_STAT_BUSY_TIMEOUT),
         )
 
     async def get_l2cb_status(self) -> L2CBStatus:
@@ -559,6 +611,27 @@ class L2TriggerSystem:
     async def reset_tib_event_count(self):
         """Reset the TIB event counter"""
         await self._send_recv(L2TCPMsgType.L2CB_RESET_TIB_COUNT)
+
+    async def set_clock_source_local(self, local: bool):
+        """Select the clock/PPS source: True = local oscillator (test mode), False = TIB.
+        The CTDB clock and PPS outputs are muted during the switch-over (up to ~1.1 s)."""
+        await self._send_recv(L2TCPMsgType.L2CB_SET_CLOCK_SOURCE, struct.pack("<H", 1 if local else 0))
+
+    async def set_l1a_backloop_enabled(self, enabled: bool):
+        """Generate the L1A internally from the up-going trigger (test mode)"""
+        await self._send_recv(L2TCPMsgType.L2CB_SET_L1A_BACKLOOP, struct.pack("<H", 1 if enabled else 0))
+
+    async def set_l1a_busy_sequence_enabled(self, enabled: bool):
+        """Forward an L1A only after the previous L1A / FEB-BUSY cycle has completed"""
+        await self._send_recv(L2TCPMsgType.L2CB_SET_L1A_BUSY_SEQ, struct.pack("<H", 1 if enabled else 0))
+
+    async def set_busy_timeout(self, timeout_us: int):
+        """Set the maximum time between an L1A and the FEB-BUSY, in us (0-255)"""
+        await self._send_recv(L2TCPMsgType.L2CB_SET_BUSY_TIMEOUT, struct.pack("<H", timeout_us))
+
+    async def clear_busy_timeout_error(self):
+        """Clear the sticky BUSY timeout flag"""
+        await self._send_recv(L2TCPMsgType.L2CB_CLEAR_BUSY_TIMEOUT)
 
     async def set_l1_scalers_enabled(self, enabled: bool):
         """Enable or disable L1 counters on all slots"""
@@ -618,7 +691,7 @@ class L2TriggerSystem:
 
     async def get_fast_poll(self) -> Tuple[L2CBStatus, Dict[int, CTDBMonitoringData]]:
         _, data = await self._send_recv(L2TCPMsgType.FAST_POLL)
-        l2cb_size = struct.calcsize("<QIIIIHHHHHH")
+        l2cb_size = struct.calcsize(L2CB_STATE_FORMAT)
         l2cb = self._parse_l2cb(data[:l2cb_size])
         
         mon_data = data[l2cb_size:]

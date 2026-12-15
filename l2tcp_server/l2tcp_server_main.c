@@ -187,6 +187,11 @@ static size_t get_expected_payload_len(uint16_t type) {
         case L2TCP_MSG_L2CB_SET_BUSY_ENABLE_SLOT: return 4;
         case L2TCP_MSG_L2CB_RESET_TIB_COUNT:      return 0;
         case L2TCP_MSG_L2CB_SET_L1SCALERS_EN:     return sizeof(l2tcp_payload_u16_t);
+        case L2TCP_MSG_L2CB_SET_CLOCK_SOURCE:     return sizeof(l2tcp_payload_u16_t);
+        case L2TCP_MSG_L2CB_SET_L1A_BACKLOOP:     return sizeof(l2tcp_payload_u16_t);
+        case L2TCP_MSG_L2CB_SET_L1A_BUSY_SEQ:     return sizeof(l2tcp_payload_u16_t);
+        case L2TCP_MSG_L2CB_SET_BUSY_TIMEOUT:     return sizeof(l2tcp_payload_u16_t);
+        case L2TCP_MSG_L2CB_CLEAR_BUSY_TIMEOUT:   return 0;
         case L2TCP_MSG_CTDB_SET_CH_POWER:         return sizeof(l2tcp_payload_ch_ctrl_t);
         case L2TCP_MSG_CTDB_SET_CH_TRIG:          return sizeof(l2tcp_payload_ch_ctrl_t);
         case L2TCP_MSG_CTDB_SET_CH_DELAY:         return sizeof(l2tcp_payload_ch_delay_t);
@@ -244,6 +249,11 @@ static const char* msg_type_to_str(uint16_t type) {
         case L2TCP_MSG_L2CB_SET_BUSY_ENABLE_SLOT: return "L2CB_SET_BUSY_ENABLE_SLOT";
         case L2TCP_MSG_L2CB_RESET_TIB_COUNT:      return "L2CB_RESET_TIB_COUNT";
         case L2TCP_MSG_L2CB_SET_L1SCALERS_EN:     return "L2CB_SET_L1SCALERS_EN";
+        case L2TCP_MSG_L2CB_SET_CLOCK_SOURCE:     return "L2CB_SET_CLOCK_SOURCE";
+        case L2TCP_MSG_L2CB_SET_L1A_BACKLOOP:     return "L2CB_SET_L1A_BACKLOOP";
+        case L2TCP_MSG_L2CB_SET_L1A_BUSY_SEQ:     return "L2CB_SET_L1A_BUSY_SEQ";
+        case L2TCP_MSG_L2CB_SET_BUSY_TIMEOUT:     return "L2CB_SET_BUSY_TIMEOUT";
+        case L2TCP_MSG_L2CB_CLEAR_BUSY_TIMEOUT:   return "L2CB_CLEAR_BUSY_TIMEOUT";
         case L2TCP_MSG_CTDB_SET_CH_POWER:         return "CTDB_SET_CH_POWER";
         case L2TCP_MSG_CTDB_SET_CH_TRIG:          return "CTDB_SET_CH_TRIG";
         case L2TCP_MSG_CTDB_SET_CH_DELAY:         return "CTDB_SET_CH_DELAY";
@@ -429,9 +439,16 @@ static int is_polling_msg(uint16_t type) {
 static void fill_l2cb_state(l2tcp_payload_l2cb_state_t *p) {
     p->fw_rev = cta_l2cb_getFirmwareRevision();
     p->timestamp = cta_l2cb_readTimestamp();
-    uint16_t mcf, busy, tib;
-    cta_l2cb_getControlState(&mcf, &busy, &tib);
-    p->ctrl_state = (mcf ? 0x1 : 0) | (busy ? 0x2 : 0) | (tib ? 0x4 : 0);
+    uint16_t ctrl = cta_l2cb_getControlRegister();
+    p->ctrl_state =
+        (testBitVal16(ctrl, BIT_CTA_L2CB_CTRL_MCF_EN)                ? 0x01 : 0) |
+        (testBitVal16(ctrl, BIT_CTA_L2CB_CTRL_BUSY_GLITCH_FILTER_EN) ? 0x02 : 0) |
+        (testBitVal16(ctrl, BIT_CTA_L2CB_CTRL_TIB_TRIG_BUSY_BLOCK)   ? 0x04 : 0) |
+        (testBitVal16(ctrl, BIT_CTA_L2CB_CTRL_CLOCK_SOURCE_LOCAL)    ? 0x08 : 0) |
+        (testBitVal16(ctrl, BIT_CTA_L2CB_CTRL_L1A_BACKLOOP)          ? 0x10 : 0) |
+        (testBitVal16(ctrl, BIT_CTA_L2CB_CTRL_L1A_BUSY_SEQUENCE)     ? 0x20 : 0);
+    p->stat = cta_l2cb_getStatusRegister();
+    p->busy_timeout = cta_l2cb_getBusyTimeout();
     p->mcf_threshold = cta_l2cb_getMCFThreshold();
     p->mcf_delay = cta_l2cb_getMCFDelay();
     p->l1_deadtime = cta_l2cb_getL1Deadtime();
@@ -610,6 +627,10 @@ static void handle_request() {
             case L2TCP_MSG_L2CB_SET_MCF_DELAY:
             case L2TCP_MSG_L2CB_SET_L1_DEADTIME:
             case L2TCP_MSG_L2CB_SET_L1SCALERS_EN: 
+            case L2TCP_MSG_L2CB_SET_CLOCK_SOURCE:
+            case L2TCP_MSG_L2CB_SET_L1A_BACKLOOP:
+            case L2TCP_MSG_L2CB_SET_L1A_BUSY_SEQ:
+            case L2TCP_MSG_L2CB_SET_BUSY_TIMEOUT:
                 printf(" val: %d", ((l2tcp_payload_u16_t*)buffer)->value); 
                 break;
             case L2TCP_MSG_L2CB_SET_BUSY_ENABLE_MASK: 
@@ -651,6 +672,7 @@ static void handle_request() {
                 break;
             case L2TCP_MSG_FLASH_L2CB_FW:
             case L2TCP_MSG_L2CB_RESET_TIB_COUNT:
+            case L2TCP_MSG_L2CB_CLEAR_BUSY_TIMEOUT:
             default:
                 // nothing to print here
                 break;
@@ -859,6 +881,36 @@ static void handle_request() {
             send_ack(hdr.seq, show_msg);
             break;
         }
+        case L2TCP_MSG_L2CB_SET_CLOCK_SOURCE: {
+            uint16_t local = ((l2tcp_payload_u16_t*)buffer)->value ? 1 : 0;
+            printf("Clock source set to %s (CTDB clock/PPS muted during switch-over)\n",
+                   local ? "local oscillator (test mode)" : "TIB");
+            cta_l2cb_setClockSourceLocal(local);
+            send_ack(hdr.seq, show_msg);
+            break;
+        }
+        case L2TCP_MSG_L2CB_SET_L1A_BACKLOOP: {
+            uint16_t on = ((l2tcp_payload_u16_t*)buffer)->value ? 1 : 0;
+            printf("L1A back-loop %s\n", on ? "enabled (test mode)" : "disabled");
+            cta_l2cb_setL1ABackloopEnabled(on);
+            send_ack(hdr.seq, show_msg);
+            break;
+        }
+        case L2TCP_MSG_L2CB_SET_L1A_BUSY_SEQ:
+            cta_l2cb_setL1ABusySequenceEnabled(((l2tcp_payload_u16_t*)buffer)->value ? 1 : 0);
+            send_ack(hdr.seq, show_msg);
+            break;
+        case L2TCP_MSG_L2CB_SET_BUSY_TIMEOUT: {
+            uint16_t val = ((l2tcp_payload_u16_t*)buffer)->value;
+            if (val > CTA_L2CB_BUSY_TIMEOUT_MAX) val = CTA_L2CB_BUSY_TIMEOUT_MAX;
+            cta_l2cb_setBusyTimeout(val);
+            send_ack(hdr.seq, show_msg);
+            break;
+        }
+        case L2TCP_MSG_L2CB_CLEAR_BUSY_TIMEOUT:
+            cta_l2cb_clearBusyTimeoutError();
+            send_ack(hdr.seq, show_msg);
+            break;
         case L2TCP_MSG_L2CB_SET_L1SCALERS_EN: {
             l2tcp_payload_u16_t *p = (l2tcp_payload_u16_t *)buffer;
             if (p->value) {

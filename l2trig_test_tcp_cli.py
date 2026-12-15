@@ -95,6 +95,11 @@ def print_help():
     print("  busy_slot <slot> <0|1>  - Set busy enable for a specific slot")
     print("  tib_reset               - Reset TIB event counter")
     print("  l1scalers_en <0|1>      - Disable or enable L1 counters on all slots")
+    print("  clock_local <0|1>       - Clock/PPS from local oscillator (1, test mode) or TIB (0)")
+    print("  backloop <0|1>          - L1A back-loop from trigger-up (test mode)")
+    print("  busy_seq <0|1>          - L1A / FEB-BUSY sequence")
+    print("  busy_timeout <us>       - Set BUSY timeout (0-255 us)")
+    print("  busy_timeout_clear      - Clear the sticky BUSY timeout flag")
 
     print("\nCTDB (Per-Slot/Channel) Commands:")
 
@@ -253,6 +258,11 @@ async def run_cli(host, port, keepalive_enabled):
                 print(f"  TIB Output Count: {s.tib_output_count}")
                 print(f"  Busy Mask: 0x{s.busy_mask:08x}")
                 print(f"  Busy Stuck: 0x{s.busy_stuck:08x}")
+                print(f"  Test Modes: ClockLocal={s.clock_source_local}, L1ABackloop={s.l1a_backloop_enabled}, L1ABusySeq={s.l1a_busy_sequence_enabled}")
+                print(f"  BUSY Timeout: {s.busy_timeout_us} us (error flag: {s.busy_timeout_error})")
+                print(f"  Status:    0x{s.status_raw:04x} TIBBusyStuck={s.tib_busy_stuck}, PLLLocked={s.tib_clock_locked}, "
+                      f"OutputsRunning={s.clock_outputs_running}, PPSAligned={s.clock_pps_aligned}, PPSPhaseError={s.pps_phase_error}, "
+                      f"LockLost={s.clock_lock_lost}, ActiveSource={'LOCAL' if s.active_clock_source_local else 'TIB'}")
 
             elif cmd == "mcf":
                 await system.set_mcf_enabled(int(parts[1]) == 1)
@@ -288,6 +298,21 @@ async def run_cli(host, port, keepalive_enabled):
                 enabled = int(parts[1]) == 1
                 await system.set_l1_scalers_enabled(enabled)
                 print(f"L1 counters {'started' if enabled else 'stopped'}.")
+            elif cmd == "clock_local":
+                await system.set_clock_source_local(int(parts[1]) == 1)
+                print("Clock source set.")
+            elif cmd == "backloop":
+                await system.set_l1a_backloop_enabled(int(parts[1]) == 1)
+                print("L1A back-loop set.")
+            elif cmd == "busy_seq":
+                await system.set_l1a_busy_sequence_enabled(int(parts[1]) == 1)
+                print("L1A busy sequence set.")
+            elif cmd == "busy_timeout":
+                await system.set_busy_timeout(int(parts[1]))
+                print("BUSY timeout set.")
+            elif cmd == "busy_timeout_clear":
+                await system.clear_busy_timeout_error()
+                print("BUSY timeout flag cleared.")
 
             elif cmd == "mon":
                 slot = int(parts[1])

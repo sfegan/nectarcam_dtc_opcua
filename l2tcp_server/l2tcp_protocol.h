@@ -50,6 +50,11 @@ typedef enum {
     L2TCP_MSG_L2CB_SET_BUSY_ENABLE_SLOT = 0x18,
     L2TCP_MSG_L2CB_RESET_TIB_COUNT    = 0x19,
     L2TCP_MSG_L2CB_SET_L1SCALERS_EN   = 0x1A,
+    L2TCP_MSG_L2CB_SET_CLOCK_SOURCE   = 0x1B, /* v8: 1 = local oscillator (test), 0 = TIB */
+    L2TCP_MSG_L2CB_SET_L1A_BACKLOOP   = 0x1C, /* v8: 1 = L1A from trigger-up (test), 0 = TIB */
+    L2TCP_MSG_L2CB_SET_L1A_BUSY_SEQ   = 0x1D, /* v8: L1A / FEB-BUSY sequence enable */
+    L2TCP_MSG_L2CB_SET_BUSY_TIMEOUT   = 0x1E, /* v8: BUSY timeout in us (0-255) */
+    L2TCP_MSG_L2CB_CLEAR_BUSY_TIMEOUT = 0x1F, /* v8: clear sticky BUSY timeout flag */
 
     /* CTDB Single Channel Control */
     L2TCP_MSG_CTDB_SET_CH_POWER       = 0x20,
@@ -86,7 +91,7 @@ typedef enum {
     L2TCP_ERR_ARTIFACT_INVALID        = 7
 } l2tcp_error_code_t;
 
-#define L2TCP_PROTOCOL_VERSION 7
+#define L2TCP_PROTOCOL_VERSION 8
 
 #define L2TCP_MAX_ARTIFACTS      2
 #define L2TCP_MAX_BLOCKS         4096
@@ -142,6 +147,8 @@ typedef struct {
     uint16_t mcf_threshold;
     uint16_t mcf_delay;
     uint16_t l1_deadtime;
+    uint16_t stat;              /* Raw L2CB STAT register (v8+) */
+    uint16_t busy_timeout;      /* BUSY timeout in us (v8+) */
     uint16_t reserved;          /* Padding */
 } l2tcp_payload_l2cb_state_t;
 

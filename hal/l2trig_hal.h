@@ -69,6 +69,9 @@ static inline void cta_l2cb_delay_cycles(volatile uint32_t cycles)
 
 #define ADDR_CTA_L2CB_CTRL		0x00
 #define BIT_CTA_L2CB_CTRL_TIB_TRIG_BUSY_BLOCK	 0
+#define BIT_CTA_L2CB_CTRL_CLOCK_SOURCE_LOCAL	 1	// 1 = fake TIB_CLK/TIB_PPS from local oscillator QOSC2 (test), 0 = TIB (fw 032+)
+#define BIT_CTA_L2CB_CTRL_L1A_BACKLOOP			 2	// 1 = L1A generated internally from trigger-up (test), 0 = TIB_EVENT_T (fw 032+)
+#define BIT_CTA_L2CB_CTRL_L1A_BUSY_SEQUENCE		 3	// 1 = forward L1A only after previous L1A/FEB-BUSY cycle completed (fw 032+)
 #define BIT_CTA_L2CB_CTRL_BUSY_GLITCH_FILTER_EN	 12
 #define BIT_CTA_L2CB_CTRL_MCF_EN		         13
 #define BIT_CTA_L2CB_CTRL_CT_CLEAR               14
@@ -77,6 +80,15 @@ static inline void cta_l2cb_delay_cycles(volatile uint32_t cycles)
 #define ADDR_CTA_L2CB_STAT		0x02
 #define BIT_CTA_L2CB_STAT_SPIBUSY		0
 #define BIT_CTA_L2CB_STAT_DELAY_BUSY	1
+#define BIT_CTA_L2CB_STAT_TIB_BUSY_STUCK	2	// 1 = TIB is in (stuck) busy state
+#define BIT_CTA_L2CB_STAT_TIB_SPARE0		3	// connected to TIB_SPARE_0
+#define BIT_CTA_L2CB_STAT_CLK_PPS_ALIGNED	4	// 1 = CTDB_CLK pattern aligned to the PPS (after PLL lock) (fw 032+)
+#define BIT_CTA_L2CB_STAT_PPS_PHASE_ERROR	5	// 1 = PPS arrived at unexpected CTDB_CLK phase (sticky until next PLL lock)
+#define BIT_CTA_L2CB_STAT_CLK_OUTPUTS_RUNNING	6	// 1 = CTDB_CLK/CTDB_PPS outputs running, 0 = muted
+#define BIT_CTA_L2CB_STAT_TIB_CLK_LOCKED	7	// 1 = TIB clock DCM and PLL locked
+#define BIT_CTA_L2CB_STAT_CLOCK_SOURCE_LOCAL	8	// active clock source: 0 = TIB, 1 = QOSC2 (follows CTRL bit 1 after switch-over)
+#define BIT_CTA_L2CB_STAT_CLK_LOCK_LOST		9	// 1 = no stable DCM/PLL lock for more than 200 ms (e.g. no TIB clock)
+#define BIT_CTA_L2CB_STAT_BUSY_TIMEOUT		10	// 1 = FEB-BUSY did not follow an L1A within BUSY_TIMEOUT (sticky, RWC: write 1 to clear)
 
 #define ADDR_CTA_L2CB_SPAD		0x04		// SPI Address register
 #define ADDR_CTA_L2CB_SPTX		0x06		// SPI TX Data Register
@@ -104,6 +116,8 @@ static inline void cta_l2cb_delay_cycles(volatile uint32_t cycles)
 #define ADDR_CTA_L2CB_TIBCAMTCTH  0x30      // TIB trigger input counter, bits 31..16 (v027+)
 #define ADDR_CTA_L2CB_TIBEVENTCTL 0x32      // TIB trigger output counter (L1A), bits 15..0 (v027+)
 #define ADDR_CTA_L2CB_TIBEVENTCTH 0x34      // TIB trigger output counter (L1A), bits 31..16 (v027+)
+#define ADDR_CTA_L2CB_BUSY_TIMEOUT 0x36     // Max time between L1A and FEB-BUSY in 1 us steps, 8 bit (fw 032+)
+#define CTA_L2CB_BUSY_TIMEOUT_MAX 0x00FF    // Maximum BUSY timeout code (255 us)
 
 #define ADDR_CTA_L2CB_FREV		0xfe		// Firmware Revision
 
@@ -261,6 +275,65 @@ static inline void cta_l2cb_setTIBTriggerBusyBlockEnabled(uint16_t _enabled)
 	uint16_t val = IORD_16DIRECT(BASE_CTA_L2CB, ADDR_CTA_L2CB_CTRL);
 	val = changeBitVal16(val, BIT_CTA_L2CB_CTRL_TIB_TRIG_BUSY_BLOCK, _enabled);
 	IOWR_16DIRECT(BASE_CTA_L2CB, ADDR_CTA_L2CB_CTRL, val);
+}
+
+// get the raw control register
+static inline uint16_t cta_l2cb_getControlRegister(void)
+{
+	return IORD_16DIRECT(BASE_CTA_L2CB, ADDR_CTA_L2CB_CTRL);
+}
+
+// get the raw status register
+static inline uint16_t cta_l2cb_getStatusRegister(void)
+{
+	return IORD_16DIRECT(BASE_CTA_L2CB, ADDR_CTA_L2CB_STAT);
+}
+
+// select the clock source: 1 = local oscillator QOSC2 (test mode), 0 = TIB.
+// On a change the CTDB clock and PPS outputs are muted until the PLL has
+// relocked and the next PPS has arrived (up to about 1.1 s). (fw 032+)
+static inline void cta_l2cb_setClockSourceLocal(uint16_t _local)
+{
+	uint16_t val = IORD_16DIRECT(BASE_CTA_L2CB, ADDR_CTA_L2CB_CTRL);
+	val = changeBitVal16(val, BIT_CTA_L2CB_CTRL_CLOCK_SOURCE_LOCAL, _local);
+	IOWR_16DIRECT(BASE_CTA_L2CB, ADDR_CTA_L2CB_CTRL, val);
+}
+
+// L1A back-loop: 1 = L1A to the CTDBs generated internally from the up-going
+// trigger (test mode), 0 = L1A from the TIB (TIB_EVENT_T). (fw 032+)
+static inline void cta_l2cb_setL1ABackloopEnabled(uint16_t _enabled)
+{
+	uint16_t val = IORD_16DIRECT(BASE_CTA_L2CB, ADDR_CTA_L2CB_CTRL);
+	val = changeBitVal16(val, BIT_CTA_L2CB_CTRL_L1A_BACKLOOP, _enabled);
+	IOWR_16DIRECT(BASE_CTA_L2CB, ADDR_CTA_L2CB_CTRL, val);
+}
+
+// L1A/FEB-BUSY sequence: 1 = forward an L1A only if FEB-BUSY is off and the
+// previous L1A's FEB-BUSY came on within BUSY_TIMEOUT and went off again;
+// 0 = forward all L1As. (fw 032+)
+static inline void cta_l2cb_setL1ABusySequenceEnabled(uint16_t _enabled)
+{
+	uint16_t val = IORD_16DIRECT(BASE_CTA_L2CB, ADDR_CTA_L2CB_CTRL);
+	val = changeBitVal16(val, BIT_CTA_L2CB_CTRL_L1A_BUSY_SEQUENCE, _enabled);
+	IOWR_16DIRECT(BASE_CTA_L2CB, ADDR_CTA_L2CB_CTRL, val);
+}
+
+// BUSY timeout in us (0-255): max time between an L1A and the FEB-BUSY (fw 032+)
+static inline uint16_t cta_l2cb_getBusyTimeout(void)
+{
+	return IORD_16DIRECT(BASE_CTA_L2CB, ADDR_CTA_L2CB_BUSY_TIMEOUT) & 0x00FF;
+}
+
+static inline void cta_l2cb_setBusyTimeout(uint16_t _timeout_us)
+{
+	if (_timeout_us > CTA_L2CB_BUSY_TIMEOUT_MAX) _timeout_us = CTA_L2CB_BUSY_TIMEOUT_MAX;
+	IOWR_16DIRECT(BASE_CTA_L2CB, ADDR_CTA_L2CB_BUSY_TIMEOUT, _timeout_us);
+}
+
+// clear the sticky BUSY timeout flag (STAT bit 10, write 1 to clear) (fw 032+)
+static inline void cta_l2cb_clearBusyTimeoutError(void)
+{
+	IOWR_16DIRECT(BASE_CTA_L2CB, ADDR_CTA_L2CB_STAT, (uint16_t)(1 << BIT_CTA_L2CB_STAT_BUSY_TIMEOUT));
 }
 
 // ***** Helper Functions to set and get muon candidate flag (MCF) parameters
