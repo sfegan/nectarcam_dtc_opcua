@@ -249,6 +249,22 @@ class L2TrigTestClient:
         print(f"L2CB Firmware: 0x{l2cb_fw:04X} | Uptime: {l2cb_uptime/1e9:.3f} s")
         print(f"L2CB Status: MCF={'ON' if l2cb_mcf else 'OFF'}, BusyGlitchFilter={'ON' if l2cb_glitch else 'OFF'}, TIBTriggerBusyBlock={'ON' if l2cb_tib else 'OFF'}, L1Deadtime={l2cb_deadtime:.1f} ns")
         print(f"TIB Counters: Input={l2cb_tib_in:,} ({l2cb_tib_in_rate:.1f} Hz), Output={l2cb_tib_out:,} ({l2cb_tib_out_rate:.1f} Hz)")
+
+        def onoff(v): return "ON" if v else "OFF"
+        clk_local = await self.read_variable("CrateClockSourceLocal")
+        clk_active_local = await self.read_variable("CrateActiveClockSourceLocal")
+        print(f"Clock: Source={'LOCAL (test)' if clk_active_local else 'TIB'}"
+              f"{' (switching to ' + ('LOCAL' if clk_local else 'TIB') + ')' if bool(clk_local) != bool(clk_active_local) else ''}, "
+              f"PLLLocked={onoff(await self.read_variable('CrateTIBClockLocked'))}, "
+              f"OutputsRunning={onoff(await self.read_variable('CrateClockOutputsRunning'))}, "
+              f"PPSAligned={onoff(await self.read_variable('CrateClockPPSAligned'))}, "
+              f"PPSPhaseError={onoff(await self.read_variable('CratePPSPhaseError'))}, "
+              f"LockLost={onoff(await self.read_variable('CrateClockLockLost'))}")
+        print(f"L1A / BUSY: Backloop(test)={onoff(await self.read_variable('CrateL1ABackloopEnabled'))}, "
+              f"BusySequence={onoff(await self.read_variable('CrateL1ABusySequenceEnabled'))}, "
+              f"BusyTimeout={await self.read_variable('CrateBusyTimeout'):.0f} us, "
+              f"BusyTimeoutError={onoff(await self.read_variable('CrateBusyTimeoutError'))}, "
+              f"TIBBusyStuck={onoff(await self.read_variable('CrateTIBBusyStuck'))}")
         
         ctdb_fw = await self.read_variable("BoardFirmwareRevision")
         ctdb_curr = await self.read_variable("BoardBaseCurrent")
@@ -367,6 +383,11 @@ async def interactive_loop(client: L2TrigTestClient):
                 print(f"  deadtime <ns>        Set L2CB L1 deadtime (0-{int(MAX_L1_DEADTIME_NS)} ns)")
                 print("  glitch <on|off>      Set L2CB busy glitch filter enabled status")
                 print("  tibblock <on|off>    Set L2CB TIB trigger block enabled status")
+                print("  clocklocal <on|off>  Clock/PPS from local oscillator (on, test mode) or TIB (off)")
+                print("  backloop <on|off>    Set L1A back-loop from trigger-up (test mode)")
+                print("  busyseq <on|off>     Set L1A / FEB-BUSY sequence enabled")
+                print("  busytimeout <us>     Set BUSY timeout (0-255 us)")
+                print("  clearbusytimeout     Clear the latched BUSY timeout error")
                 print("  health               Perform health check")
                 print("  shutdown             Emergency power shutdown")
                 print("  call <name> [args]   Generic method call")
@@ -468,6 +489,20 @@ async def interactive_loop(client: L2TrigTestClient):
             elif cmd == "tibblock":
                 if len(args) != 1: print("Usage: tibblock <on|off>")
                 else: await client.call_method("SetTIBTriggerBusyBlockEnabled", args[0])
+            elif cmd == "clocklocal":
+                if len(args) != 1: print("Usage: clocklocal <on|off>")
+                else: await client.call_method("SetClockSourceLocal", args[0])
+            elif cmd == "backloop":
+                if len(args) != 1: print("Usage: backloop <on|off>")
+                else: await client.call_method("SetL1ABackloopEnabled", args[0])
+            elif cmd == "busyseq":
+                if len(args) != 1: print("Usage: busyseq <on|off>")
+                else: await client.call_method("SetL1ABusySequenceEnabled", args[0])
+            elif cmd == "busytimeout":
+                if len(args) != 1: print("Usage: busytimeout <us>")
+                else: await client.call_method("SetBusyTimeout", float(args[0]))
+            elif cmd == "clearbusytimeout":
+                await client.call_method("ClearBusyTimeoutError")
             else:
                 print(f"Unknown command: {cmd}")
 
