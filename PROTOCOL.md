@@ -23,14 +23,14 @@ Every message starts with a fixed-size 8-byte header.
 
 ## HELLO Exchange (Handshake)
 
-Before any functional commands are accepted, a version check handshake must occur. There is no version negotiation: client and server must implement exactly the same protocol version, since the message layouts are fixed per version.
+Before any functional commands are accepted, a version check handshake must occur. The server accepts only its own protocol version, and the client and server must then use exactly that version, since the message layouts are fixed per version.
 
 1. **Client sends `HELLO` (0x07):** The payload is a `uint16` representing the client's protocol version.
 2. **Server responds `HELLO` (0x07):** The payload is a `uint16` representing the server's protocol version.
 3. **Version Check:**
     - If the client version matches the server version, the connection is considered **negotiated** and commands are accepted.
     - If there is a mismatch, the server sets `is_negotiated = 0` but still responds with its version, so the client can report the mismatch.
-    - On a mismatch the client must close the connection. It must **not** send another `HELLO` with the server's version: claiming a version whose message layouts it does not implement would result in malformed or misinterpreted messages.
+    - On a mismatch, a client that also implements the server's version may send another `HELLO` with that version and continue using it. Otherwise it should close the connection. A client must **not** claim a version it does not actually implement: message layouts change between versions, so this would result in malformed or misinterpreted messages. (The clients in this repository implement only the current version.)
 
 **Important:** If any message other than `HELLO` is sent before negotiation is complete, the server will respond with an `L2TCP_ERR_NOT_INITIALIZED` error and close the connection.
 
