@@ -20,12 +20,7 @@ else
 	SOURCES += smc.c
 endif
 
-# Installation paths
-PREFIX ?= /usr/local
-LIBDIR = $(PREFIX)/lib
-INCLUDEDIR = $(PREFIX)/include
-
-.PHONY: all clean install uninstall
+.PHONY: all clean
 
 all: $(TARGET)
 
@@ -38,22 +33,6 @@ l2trig_direct_client: l2trig_direct_client.c $(HEADERS) $(TARGET_LIBRARY)
 	@echo "Built l2trig_direct_client"
 
 clean:
-	rm -f $(TARGET) test_smc_emulation test_hal
+	rm -f $(TARGET)
 	@echo "Cleaned build artifacts"
 
-install: $(TARGET)
-	install -d $(LIBDIR)
-	install -m 755 $(TARGET) $(LIBDIR)
-	install -d $(INCLUDEDIR)
-	install -m 644 l2trig_hal.h $(INCLUDEDIR)
-	ldconfig
-	@echo "Installed to $(PREFIX)"
-
-uninstall:
-	rm -f $(LIBDIR)/$(TARGET)
-	rm -f $(INCLUDEDIR)/l2trig_hal.h
-	ldconfig
-	@echo "Uninstalled from $(PREFIX)"
-
-test: test_smc_emulation
-	./test_smc_emulation
