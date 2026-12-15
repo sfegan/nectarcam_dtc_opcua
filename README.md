@@ -32,6 +32,8 @@ wget https://github.com/sfegan/nectarcam_dtc_opcua/releases/download/latest/l2tc
 wget https://github.com/sfegan/nectarcam_dtc_opcua/releases/download/latest/l2trig_direct_client
 ```
 
+The software targets L2CB firmware 032 or later (user manual v17), which adds the clock source selection, L1A back-loop, L1A / BUSY sequence and BUSY timeout. The backend server and the OPC UA bridge must be updated together: they use protocol version 8 and refuse to talk to a different version.
+
 ### 2. Install Python Bridge (Control PC)
 On your control workstation, you can install the required Python dependencies either using standard `pip` or by creating a dedicated Conda environment. Python 3.11 or later is required (the `asyncua` 2.x OPC UA library depends on it).
 
@@ -88,7 +90,13 @@ The **Direct Client** (`l2trig_direct_client`) provides native access to the har
 | :--- | :--- |
 | `l2cb_fw` | Get L2CB firmware revision |
 | `ts` | Get L2CB timestamp |
-| `state` | Get L2CB control state (MCF, Glitch, TIB block) |
+| `state` | Get L2CB control state (MCF, Glitch, TIB block, clock source, L1A back-loop, L1A/BUSY sequence, BUSY timeout) |
+| `stat` | Read and decode the L2CB status register (clock / PLL / PPS state, TIB busy stuck, BUSY timeout error) |
+| `clocksrc <tib\|local>` | Set clock and PPS source: TIB (normal) or local oscillator (test mode; CTDB clock/PPS outputs are muted for about 1 s on a change) |
+| `backloop <on\|off>` | Set L1A back-loop from trigger-up (test mode, bypasses the TIB) |
+| `busyseq <on\|off>` | Set L1A / FEB-BUSY sequence |
+| `busytimeout [us]` | Get/Set BUSY timeout (1µs steps, 0-255) |
+| `clearbusyto` | Clear the latched BUSY timeout error |
 | `tib_count` | Get TIB camera input and event output counts |
 | `tib_reset` | Reset both TIB hardware counters simultaneously |
 | `busy_mask [m]` | Get/Set 32-bit busy mask (hex) |
@@ -180,6 +188,25 @@ All monitoring data is accessible under `L2Trigger.Monitoring`:
 - `CrateMCFDelay` (`Double`) — MCF delay in ns (0-140ns in 20ns steps)
 - `CrateL1Deadtime` (`Double`) — L1 deadtime in ns (0-1275ns in 5ns steps)
 
+**L2CB Clock, L1A and BUSY Timeout (Scalars; L2CB firmware 032+):**
+
+Settings:
+- `CrateClockSourceLocal` (`Boolean`) — Requested clock/PPS source: local oscillator (test mode) if true, TIB if false
+- `CrateL1ABackloopEnabled` (`Boolean`) — L1A back-loop from trigger-up (test mode)
+- `CrateL1ABusySequenceEnabled` (`Boolean`) — L1A / FEB-BUSY sequence enabled
+- `CrateBusyTimeout` (`Double`) — BUSY timeout in µs (0-255µs in 1µs steps)
+
+Status (from the L2CB status register, refreshed with the fast poll):
+- `CrateStatusRegister` (`UInt16`) — Raw status register
+- `CrateActiveClockSourceLocal` (`Boolean`) — Clock source actually in use is the local oscillator. Lags `CrateClockSourceLocal` by about 1 s after a change
+- `CrateTIBClockLocked` (`Boolean`) — TIB clock PLL locked
+- `CrateClockOutputsRunning` (`Boolean`) — Clock outputs to the CTDBs running (false while muted during a clock source change)
+- `CrateClockPPSAligned` (`Boolean`) — Clock aligned to PPS
+- `CratePPSPhaseError` (`Boolean`) — PPS phase error detected (sticky in hardware)
+- `CrateClockLockLost` (`Boolean`) — Clock lock lost for more than 200ms
+- `CrateTIBBusyStuck` (`Boolean`) — TIB BUSY stuck
+- `CrateBusyTimeoutError` (`Boolean`) — BUSY timeout occurred (latched until cleared with `ClearBusyTimeoutError`)
+
 **Per-Slot Board Data (Arrays; one element per configured slot):**
 - `BoardSlotId` (`UInt16[]`) — List of active slot numbers
 - `BoardFirmwareRevision` (`UInt16[]`) — Firmware per CTDB board
@@ -239,6 +266,11 @@ Methods return a string prefixed with **`OK`** or **`ERROR:`**, including when t
 | `SetBusyGlitchFilterEnabled`| `enabled: Boolean` | Enable/Disable busy glitch filter |
 | `SetTIBTriggerBusyBlockEnabled`| `enabled: Boolean` | Enable/Disable TIB trigger blocking |
 | `SetL1Deadtime` | `deadtime: Double` | Set L1 deadtime in ns (0-1275ns in 5ns steps) |
+| `SetClockSourceLocal` | `local: Boolean` | Select the clock/PPS source: local oscillator (true, **test mode**) or TIB (false). CTDB clock/PPS outputs are muted for about 1s during the change |
+| `SetL1ABackloopEnabled` | `enabled: Boolean` | Enable/Disable the L1A back-loop from trigger-up (**test mode**, bypasses the TIB) |
+| `SetL1ABusySequenceEnabled` | `enabled: Boolean` | Enable/Disable the L1A / FEB-BUSY sequence |
+| `SetBusyTimeout` | `timeout_us: Double` | Set BUSY timeout in µs (0-255µs in 1µs steps) |
+| `ClearBusyTimeoutError` | None | Clear the latched BUSY timeout error |
 | `SetL1ScalerEnabled` | `enabled: Boolean` | Start/stop L1 scaler counters on all active boards |
 | `SetModuleIsImmutable` | `module: Int32, immutable: Boolean` | Set whether a module is immutable (protected from changes) |
 | `SetSlotChannelIsImmutable` | `slot: Int16, channel: Int16, immutable: Boolean` | Set whether a module is immutable by slot and channel |
@@ -340,8 +372,8 @@ graph TD
 
 Five client applications are included in the repository for different use cases. Four of them are implemented in Python and run on the control PC, while the `l2trig_direct_client` is a native C application that runs on the ARM board for direct hardware access. Of the four Python applications, three are OPC UA clients that connect to the `l2trig_asyncua_bridge.py` server, while the fourth is a TCP client that connects directly to the `l2tcp_server` backend for low-level testing.
 
-- `l2trig_gui.py`: A GUI application for monitoring and controlling the system via OPC UA. It provides real-time status updates and interactive controls for power and trigger settings.
-- `l2trig_tui.py`: A text-based terminal interface (TUI) for monitoring and control via OPC UA. It provides a dense, real-time overview of the system state and is ideal for use over remote terminal connections.
+- `l2trig_gui.py`: A GUI application for monitoring and controlling the system via OPC UA. It provides real-time status updates and interactive controls for power and trigger settings. The status panel summarises the clock and L1A / BUSY state, and the "Clock & BUSY" tab beside the crate controls shows the clock, PPS and BUSY status indicators and sets the clock source, L1A back-loop, L1A / BUSY sequence and BUSY timeout. Turning on either test mode (local clock, L1A back-loop) asks for confirmation.
+- `l2trig_tui.py`: A text-based terminal interface (TUI) for monitoring and control via OPC UA. It provides a dense, real-time overview of the system state and is ideal for use over remote terminal connections. The fourth header line shows the clock, L1A and BUSY timeout state; keys `G/g` (local clock, test mode), `A/a` (L1A back-loop, test mode) and `S/s` (L1A / BUSY sequence) turn these on/off, `U/u` and `V/v` change the BUSY timeout by ±1µs and ±10µs, and `Z` clears the BUSY timeout error.
 - `l2trig_test_opcua_cli.py`: An interactive command-line client for testing and debugging the OPC UA interface. It allows users to read monitoring variables and call control methods directly from the terminal, making it useful for quick tests and automation scripts.
 - `l2trig_test_tcp_cli.py`: A simple TCP client for testing the backend server's binary protocol. It can be used to send raw commands and receive responses, bypassing the OPC UA layer for low-level diagnostics.
 - `l2trig_direct_client`: A command-line tool that runs on the ARM board, allowing direct access to the hardware for pre-configuration and diagnostics. It supports commands for reading firmware versions, configuring power and trigger settings, and more.
