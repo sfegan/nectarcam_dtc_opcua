@@ -189,7 +189,26 @@ class L2TriggerBridgeServer:
         ("CrateNumBoardL1AScalerEnabled", 0, ua.VariantType.UInt16, "Number of boards with L1 scalers enabled"),
     ]
 
-    def __init__(self, 
+    # Variables published from each poll, used to mark them stale when the
+    # server rejects that poll (the connection is up but the data is not
+    # being refreshed).
+    _FAST_POLL_VARS = (
+        "CrateFirmwareRevision", "CrateUpTime", "CrateMCFEnabled", "CrateBusyGlitchFilterEnabled",
+        "CrateTIBTriggerBusyBlockEnabled", "CrateMCFThreshold", "CrateMCFDelay", "CrateL1Deadtime",
+        "CrateTIBCameraInputCount", "CrateTIBEventOutputCount", "CrateTIBCameraInputRate",
+        "CrateTIBEventOutputRate", "CrateNumPoweredModules", "BoardBusyEnabled", "BoardBusyStuckStatus",
+        "BoardBaseCurrent", "ModuleCurrent", "ModuleState", "ModulePowerEnabled",
+        # L1 scaler enabled status comes from the fast poll's monitoring data
+        "BoardL1AScalerEnabled", "ModuleL1ScalerEnabled", "CrateNumBoardL1AScalerEnabled",
+        "SystemL1ScalerPollingEnabled",
+    )
+    _L1SCALER_COUNT_VARS = ("BoardL1AScalerCount", "ModuleL1ScalerCount")
+    _SLOW_POLL_VARS = (
+        "CrateNumTriggerEnabledModules", "BoardFirmwareRevision", "BoardCurrentLimitMin",
+        "BoardCurrentLimitMax", "ModuleTriggerEnabled", "ModuleTriggerDelay",
+    )
+
+    def __init__(self,
                  device_host: str = "127.0.0.1",
                  device_port: int = DEFAULT_PORT,
                  variable_lifetime: float = 10.0,
@@ -254,6 +273,8 @@ class L2TriggerBridgeServer:
         self.server = Server(user_manager=_PasswordUserManager(self.opcua_users) if self.opcua_users else None)
         self.namespace_idx = None
         self._vars: Dict[str, Tuple[Any, ua.VariantType]] = {}
+        # Last value and source timestamp written to each variable (see _mark_stale)
+        self._last_values: Dict[str, Tuple[Any, Optional[datetime.datetime]]] = {}
         
         # Connection tracking
         self._connected = False
@@ -271,7 +292,11 @@ class L2TriggerBridgeServer:
         self._poll_event = asyncio.Event()
         self._last_fast_poll_time: Optional[datetime.datetime] = None
         self._last_slow_poll_time: Optional[datetime.datetime] = None
-        
+        # Monotonic times of the last successful poll of each kind, for stale status
+        self._fast_poll_ok: Optional[float] = None
+        self._l1scaler_poll_ok: Optional[float] = None
+        self._slow_poll_ok: Optional[float] = None
+
         # Stats
         self._powered_count = 0
         self._enabled_count = 0
@@ -304,6 +329,24 @@ class L2TriggerBridgeServer:
         if now - self._last_contact < self.variable_lifetime:
             return ua.StatusCode(ua.StatusCodes.UncertainLastUsableValue)
         return ua.StatusCode(ua.StatusCodes.BadNoCommunication)
+
+    def _stale_status_code(self, last_ok: Optional[float]) -> ua.StatusCode:
+        """Status for values whose poll was rejected by the server while connected."""
+        if last_ok is None:
+            return ua.StatusCode(ua.StatusCodes.BadWaitingForInitialData)
+        if time.monotonic() - last_ok < self.variable_lifetime:
+            return ua.StatusCode(ua.StatusCodes.UncertainLastUsableValue)
+        return ua.StatusCode(ua.StatusCodes.BadDeviceFailure)
+
+    async def _mark_stale(self, names, last_ok: Optional[float]):
+        """Republish variables with their last value and timestamp but a stale status."""
+        # Uses the values cached by _set_var: reading them back from the node
+        # does not work once the status is Bad, as the value is then dropped.
+        status = self._stale_status_code(last_ok)
+        for name in names:
+            if name in self._last_values:
+                value, timestamp = self._last_values[name]
+                await self._set_var(name, value, timestamp, status)
 
     async def _ensure_connected(self):
         """Ensure TCP connection is established and configured"""
@@ -980,7 +1023,7 @@ class L2TriggerBridgeServer:
 
     async def _write_l1scaler_data(self, monitoring: Dict[int, CTDBMonitoringData], l1_scalers: Dict[int, Any],
                                    timestamp: datetime.datetime, polling_enabled: bool,
-                                   force_count_update: bool = False):
+                                   force_count_update: bool = False, counts_valid: bool = True):
         """Write Board/Module L1 scaler enabled status and L1 scaler counts.
 
         Board enabled status comes from the CTDB monitoring data (l1scaler_active).
@@ -988,7 +1031,8 @@ class L2TriggerBridgeServer:
         CHANNELS_PER_SLOT modules on an active board are marked enabled, all
         modules on an inactive (or offline) board are marked disabled. Count
         variables are only written when L1 scaler count polling is enabled,
-        except error paths force an update to refresh timestamps/status.
+        except error paths force an update to refresh timestamps/status. With
+        counts_valid False (the count poll was rejected) counts are not written.
         """
         sc = self._get_status_code()
 
@@ -1019,7 +1063,7 @@ class L2TriggerBridgeServer:
         await self._set_var("ModuleL1ScalerEnabled", ml1_enabled, timestamp, sc)
         await self._set_var("CrateNumBoardL1AScalerEnabled", num_active_boards, timestamp, sc)
         await self._set_var("SystemL1ScalerPollingEnabled", polling_enabled, timestamp, sc)
-        if polling_enabled or force_count_update:
+        if counts_valid and (polling_enabled or force_count_update):
             await self._set_var("BoardL1AScalerCount", l1a_counts, timestamp, sc)
             await self._set_var("ModuleL1ScalerCount", l1_counts, timestamp, sc)
 
@@ -1061,10 +1105,14 @@ class L2TriggerBridgeServer:
         try:
             l2cb, mon = await self.system.get_fast_poll()
         except L2TCPServerError as e:
-            # The server answered, so the connection is fine; keep the last
-            # published values rather than reporting the device as disconnected.
-            # (Failing CTDB slots are omitted by the server, not reported here.)
+            # The server answered, so the connection is fine: keep the last
+            # published values but mark them stale, rather than reporting the
+            # device as disconnected. (Failing CTDB slots are omitted by the
+            # server and shown as offline, not reported here.)
             logger.error(f"Fast poll rejected by server: {e}")
+            self._last_contact = time.monotonic()
+            await self._mark_stale(self._FAST_POLL_VARS, self._fast_poll_ok)
+            await self._mark_stale(self._L1SCALER_COUNT_VARS, self._l1scaler_poll_ok)
             return
         except Exception as e:
             logger.error(f"Fast poll error: {e}")
@@ -1073,17 +1121,21 @@ class L2TriggerBridgeServer:
 
         self._connected = True
         self._last_contact = time.monotonic()
+        self._fast_poll_ok = self._last_contact
         self._last_fast_poll_time = now
 
         # Check if L1 scalers need to be polled
         any_l1scaler_active = any(m.l1scaler_active for m in mon.values())
         l1scaler_polling_enabled = any_l1scaler_active or self._l1scalers_were_active
         l1_scalers = {}
+        l1_counts_valid = True
         if l1scaler_polling_enabled:
             try:
                 l1_scalers = await self.system.get_l1_scalers()
+                self._l1scaler_poll_ok = time.monotonic()
             except L2TCPServerError as e:
                 logger.error(f"L1 scaler poll rejected by server: {e}")
+                l1_counts_valid = False
             except Exception as e:
                 logger.error(f"L1 scaler poll error: {e}")
                 await self._write_connection_lost(now)
@@ -1091,7 +1143,11 @@ class L2TriggerBridgeServer:
         self._l1scalers_were_active = any_l1scaler_active
 
         await self._write_fast_data(l2cb, mon, self._last_fast_poll_time, now)
-        await self._write_l1scaler_data(mon, l1_scalers, self._last_fast_poll_time, l1scaler_polling_enabled)
+        await self._write_l1scaler_data(mon, l1_scalers, self._last_fast_poll_time,
+                                        l1scaler_polling_enabled, counts_valid=l1_counts_valid)
+        if not l1_counts_valid:
+            # Keep the last counts rather than publishing zeros, but mark them stale
+            await self._mark_stale(self._L1SCALER_COUNT_VARS, self._l1scaler_poll_ok)
 
     async def _write_connection_lost(self, now: datetime.datetime):
         """Mark the device disconnected and publish the disconnected state."""
@@ -1109,10 +1165,12 @@ class L2TriggerBridgeServer:
         try:
             configs = await self.system.get_slow_poll()
             self._last_slow_poll_time = now
+            self._slow_poll_ok = time.monotonic()
             await self._write_slow_data(configs, self._last_slow_poll_time)
         except L2TCPServerError as e:
-            # Connection is fine; keep the last published configuration
+            # Connection is fine; keep the last published configuration but mark it stale
             logger.error(f"Slow poll rejected by server: {e}")
+            await self._mark_stale(self._SLOW_POLL_VARS, self._slow_poll_ok)
         except Exception as e:
             logger.error(f"Slow poll error: {e}")
             await self._write_slow_data({}, self._last_slow_poll_time)
@@ -1160,6 +1218,7 @@ class L2TriggerBridgeServer:
                 dv.StatusCode = status
             
             await node.write_value(dv)
+            self._last_values[name] = (value, timestamp)
         except Exception as e: logger.error(f"Update {name} failed: {e}")
 
     async def start(self):

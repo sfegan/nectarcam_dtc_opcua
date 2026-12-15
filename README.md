@@ -252,7 +252,7 @@ The `l2trig_asyncua_bridge.py` supports several advanced options:
 - `--device-timeout`: TCP connection and receive timeout in seconds (default: 5.0)
 - `--poll-interval`: Frequency of fast updates in seconds for currents and errors (default: 1.0)
 - `--poll-ratio`: Ratio of fast to slow polling cycles for firmware and configuration (default: 10, meaning slow poll every 10 fast polls)
-- `--variable-lifetime`: Time in seconds for which variables keep an "uncertain, last usable value" status after the TCP connection is lost, before becoming "bad, no communication" (default: 10.0)
+- `--variable-lifetime`: Time in seconds for which variables keep an "uncertain, last usable value" status after the TCP connection is lost, before becoming "bad, no communication" (default: 10.0). If the connection is up but the server rejects a poll (fast, slow or L1 scaler counts), the variables from that poll keep their last value and timestamp with "uncertain, last usable value" status, becoming "bad, device failure" once this time has passed since the last successful poll
 - `--slots`: Comma-separated list of slots to enable (e.g., `--slots 1,2,3,13,14`); if omitted, all valid slots (1-9, 13-21) are enabled. The bridge refuses to start if any slot is invalid; duplicates are ignored
 - `--immutable-channels`: Comma-separated list of channels the server should not modify (default: `S21C11,S21C12,S21C13,S21C14,S21C15`). Format: `S<slot>C<channel>` (e.g., `S1C1,S18C15`)
 - `--opcua-endpoint`: OPC UA server endpoint URL (default: `opc.tcp://0.0.0.0:4840/l2trig/`)
