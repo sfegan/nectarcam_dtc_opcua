@@ -42,6 +42,7 @@ from l2trig_api import (
     LIMIT_L1_DEADTIME,
     LIMIT_TRIG_DELAY,
     LIMIT_CURR_CODE,
+    LIMIT_BUSY_TIMEOUT,
     MAX_TRIG_DELAY_NS,
     MAX_CURRENT_MA,
     MAX_MCF_DELAY_NS,
@@ -156,6 +157,19 @@ class L2TriggerBridgeServer:
         ("CrateMCFEnabled", False, ua.VariantType.Boolean, "L2CB MCF enabled status"),
         ("CrateBusyGlitchFilterEnabled", False, ua.VariantType.Boolean, "L2CB busy glitch filter enabled"),
         ("CrateTIBTriggerBusyBlockEnabled", False, ua.VariantType.Boolean, "L2CB TIB trigger blocking enabled"),
+        ("CrateClockSourceLocal", False, ua.VariantType.Boolean, "Clock/PPS source setting: True = local oscillator QOSC2 (test mode), False = TIB"),
+        ("CrateL1ABackloopEnabled", False, ua.VariantType.Boolean, "L1A back-loop setting: True = L1A generated from the up-going trigger (test mode), False = L1A from the TIB"),
+        ("CrateL1ABusySequenceEnabled", False, ua.VariantType.Boolean, "L1A / FEB-BUSY sequence: True = an L1A is forwarded only after the previous L1A's FEB-BUSY cycle completed within the BUSY timeout"),
+        ("CrateBusyTimeout", 0.0, ua.VariantType.Double, "BUSY timeout in us (0-255): max time between an L1A and the FEB-BUSY"),
+        ("CrateStatusRegister", 0, ua.VariantType.UInt16, "Raw L2CB STAT register"),
+        ("CrateTIBBusyStuck", False, ua.VariantType.Boolean, "TIB is in (stuck) busy state"),
+        ("CrateClockPPSAligned", False, ua.VariantType.Boolean, "CTDB clock pattern aligned to the PPS (after PLL lock)"),
+        ("CratePPSPhaseError", False, ua.VariantType.Boolean, "A PPS arrived at an unexpected CTDB clock phase (latched until the next PLL lock)"),
+        ("CrateClockOutputsRunning", False, ua.VariantType.Boolean, "CTDB clock/PPS outputs running (False = muted, e.g. during a clock switch-over or without a stable clock)"),
+        ("CrateTIBClockLocked", False, ua.VariantType.Boolean, "TIB clock DCM and PLL locked"),
+        ("CrateActiveClockSourceLocal", False, ua.VariantType.Boolean, "Active clock source: True = local oscillator QOSC2, False = TIB (follows CrateClockSourceLocal after the switch-over)"),
+        ("CrateClockLockLost", False, ua.VariantType.Boolean, "No stable DCM/PLL lock for more than 200 ms (e.g. no TIB clock)"),
+        ("CrateBusyTimeoutError", False, ua.VariantType.Boolean, "FEB-BUSY did not follow an L1A within the BUSY timeout (latched until cleared with ClearBusyTimeoutError)"),
         ("CrateMCFThreshold", 0, ua.VariantType.UInt16, "L2CB MCF threshold in modules (0-511)"),
         ("CrateMCFDelay", 0.0, ua.VariantType.Double, "L2CB MCF delay in ns"),
         ("CrateL1Deadtime", 0.0, ua.VariantType.Double, "L2CB L1 deadtime in ns"),
@@ -198,6 +212,10 @@ class L2TriggerBridgeServer:
         "CrateTIBCameraInputCount", "CrateTIBEventOutputCount", "CrateTIBCameraInputRate",
         "CrateTIBEventOutputRate", "CrateNumPoweredModules", "BoardBusyEnabled", "BoardBusyStuckStatus",
         "BoardBaseCurrent", "ModuleCurrent", "ModuleState", "ModulePowerEnabled",
+        "CrateClockSourceLocal", "CrateL1ABackloopEnabled", "CrateL1ABusySequenceEnabled",
+        "CrateBusyTimeout", "CrateStatusRegister", "CrateTIBBusyStuck", "CrateClockPPSAligned",
+        "CratePPSPhaseError", "CrateClockOutputsRunning", "CrateTIBClockLocked",
+        "CrateActiveClockSourceLocal", "CrateClockLockLost", "CrateBusyTimeoutError",
         # L1 scaler enabled status comes from the fast poll's monitoring data
         "BoardL1AScalerEnabled", "ModuleL1ScalerEnabled", "CrateNumBoardL1AScalerEnabled",
         "SystemL1ScalerPollingEnabled",
@@ -469,7 +487,7 @@ class L2TriggerBridgeServer:
             "BoardL1AScalerCount", "ModuleL1ScalerCount",
             "SystemL1ScalerPollingEnabled",
             "BoardL1AScalerEnabled", "ModuleL1ScalerEnabled", "CrateNumBoardL1AScalerEnabled"
-        }
+        } | set(self._FAST_POLL_VARS)
         fast_interval = float(self.poll_interval * 1000)
         slow_interval = float(self.poll_interval * self.poll_ratio * 1000)
 
@@ -768,6 +786,61 @@ class L2TriggerBridgeServer:
 
         @uamethod
         @_report_errors
+        async def set_clock_source_local(parent_node, local: bool):
+            """Select the clock/PPS source: True = local oscillator QOSC2 (test mode, e.g. without a TIB), False = TIB. The CTDB clock and PPS outputs are muted during the switch-over (up to about 1.1 s)."""
+            logger.warning(f"Setting clock source to {'LOCAL oscillator (test mode)' if local else 'TIB'}")
+            async with self._lock:
+                if not await self._ensure_connected(): return "ERROR: Device not connected"
+                await self.system.set_clock_source_local(local)
+            if local:
+                return "OK: Clock source set to LOCAL oscillator (TEST MODE); clock/PPS muted during switch-over"
+            return "OK: Clock source set to TIB; clock/PPS muted during switch-over"
+        await add_described_method("SetClockSourceLocal", set_clock_source_local, inputs=[a("local", ua.VariantType.Boolean)])
+
+        @uamethod
+        @_report_errors
+        async def set_l1a_backloop_enabled(parent_node, enabled: bool):
+            """Enable or disable the L1A back-loop: when enabled the L1A to the CTDBs is generated from the up-going trigger instead of the TIB (test mode)."""
+            logger.warning(f"Setting L1A back-loop to {'ENABLED (test mode)' if enabled else 'disabled'}")
+            async with self._lock:
+                if not await self._ensure_connected(): return "ERROR: Device not connected"
+                await self.system.set_l1a_backloop_enabled(enabled)
+            return "OK: L1A back-loop ENABLED (TEST MODE)" if enabled else "OK: L1A back-loop disabled"
+        await add_described_method("SetL1ABackloopEnabled", set_l1a_backloop_enabled, inputs=[a("enabled", ua.VariantType.Boolean)])
+
+        @uamethod
+        @_report_errors
+        async def set_l1a_busy_sequence_enabled(parent_node, enabled: bool):
+            """Enable or disable the L1A / FEB-BUSY sequence: when enabled an L1A is forwarded only if FEB-BUSY is off and the previous L1A's FEB-BUSY came on within the BUSY timeout and went off again."""
+            async with self._lock:
+                if not await self._ensure_connected(): return "ERROR: Device not connected"
+                await self.system.set_l1a_busy_sequence_enabled(enabled)
+            return f"OK: L1A busy sequence {'enabled' if enabled else 'disabled'}"
+        await add_described_method("SetL1ABusySequenceEnabled", set_l1a_busy_sequence_enabled, inputs=[a("enabled", ua.VariantType.Boolean)])
+
+        @uamethod
+        @_report_errors
+        async def set_busy_timeout(parent_node, timeout_us: float):
+            """Set the BUSY timeout in us (0-255, 1 us steps): the maximum time between an L1A and the FEB-BUSY."""
+            raw, warn = _clip(round(timeout_us), LIMIT_BUSY_TIMEOUT, "timeout_us", " us", 1.0)
+            async with self._lock:
+                if not await self._ensure_connected(): return "ERROR: Device not connected"
+                await self.system.set_busy_timeout(raw)
+            return f"OK{warn}"
+        await add_described_method("SetBusyTimeout", set_busy_timeout, inputs=[a("timeout_us", ua.VariantType.Double)])
+
+        @uamethod
+        @_report_errors
+        async def clear_busy_timeout_error(parent_node):
+            """Clear the latched BUSY timeout error flag (CrateBusyTimeoutError)."""
+            async with self._lock:
+                if not await self._ensure_connected(): return "ERROR: Device not connected"
+                await self.system.clear_busy_timeout_error()
+            return "OK: BUSY timeout error cleared"
+        await add_described_method("ClearBusyTimeoutError", clear_busy_timeout_error)
+
+        @uamethod
+        @_report_errors
         async def set_mcf_delay(parent_node, delay: float):
             raw, warn = mcf_delay_ns_to_raw(delay)
             async with self._lock: 
@@ -909,6 +982,19 @@ class L2TriggerBridgeServer:
         await self._set_var("CrateMCFThreshold", l2cb.mcf_threshold, timestamp, sc)
         await self._set_var("CrateMCFDelay", l2cb.mcf_delay_ns, timestamp, sc)
         await self._set_var("CrateL1Deadtime", l2cb.l1_deadtime_ns, timestamp, sc)
+        await self._set_var("CrateClockSourceLocal", l2cb.clock_source_local, timestamp, sc)
+        await self._set_var("CrateL1ABackloopEnabled", l2cb.l1a_backloop_enabled, timestamp, sc)
+        await self._set_var("CrateL1ABusySequenceEnabled", l2cb.l1a_busy_sequence_enabled, timestamp, sc)
+        await self._set_var("CrateBusyTimeout", float(l2cb.busy_timeout_us), timestamp, sc)
+        await self._set_var("CrateStatusRegister", l2cb.status_raw, timestamp, sc)
+        await self._set_var("CrateTIBBusyStuck", l2cb.tib_busy_stuck, timestamp, sc)
+        await self._set_var("CrateClockPPSAligned", l2cb.clock_pps_aligned, timestamp, sc)
+        await self._set_var("CratePPSPhaseError", l2cb.pps_phase_error, timestamp, sc)
+        await self._set_var("CrateClockOutputsRunning", l2cb.clock_outputs_running, timestamp, sc)
+        await self._set_var("CrateTIBClockLocked", l2cb.tib_clock_locked, timestamp, sc)
+        await self._set_var("CrateActiveClockSourceLocal", l2cb.active_clock_source_local, timestamp, sc)
+        await self._set_var("CrateClockLockLost", l2cb.clock_lock_lost, timestamp, sc)
+        await self._set_var("CrateBusyTimeoutError", l2cb.busy_timeout_error, timestamp, sc)
 
         # Helper to calculate difference handling 32-bit hardware rollover
         def get_diff(current, last):
